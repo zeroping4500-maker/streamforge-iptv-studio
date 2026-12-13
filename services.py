@@ -645,6 +645,14 @@ def sync_source(source_id, playlist_id, user_agent="", referrer="") -> dict:
                 updated += 1
                 continue
             if match:
+                # Link a matching channel that no source owns yet, so the
+                # source shows its channels and re-syncs keep it up to date.
+                if not match["source_id"]:
+                    conn.execute(
+                        "UPDATE channels SET source_id = %s WHERE id = %s",
+                        (source_id, match["id"]),
+                    )
+                    updated += 1
                 continue
             index += 1
             rows.append((
@@ -885,8 +893,9 @@ def overview() -> dict:
             SELECT (SELECT COUNT(*) FROM playlists) AS playlists,
                    (SELECT COUNT(*) FROM channels) AS channels,
                    (SELECT COUNT(*) FROM channels WHERE enabled = 1) AS channels_enabled,
-                   (SELECT COUNT(*) FROM provider_sources) AS sources,
-                   (SELECT COUNT(*) FROM provider_sources WHERE enabled = 1) AS sources_enabled,
+                   (SELECT COUNT(*) FROM provider_sources WHERE provider_type = 'm3u') AS sources,
+                   (SELECT COUNT(*) FROM provider_sources
+                     WHERE enabled = 1 AND provider_type = 'm3u') AS sources_enabled,
                    (SELECT COUNT(*) FROM admin_sessions WHERE expires_at > %s) AS sessions
             """,
             (_now(),),

@@ -663,7 +663,7 @@ a.channel-name:hover { color: var(--accent-text); text-decoration: none; }
 /* Dialogs ----------------------------------------------------------------- */
 
 .dialog {
-  width: min(560px, calc(100vw - 32px));
+  width: min(560px, calc(100% - 32px));
   max-height: calc(100vh - 64px);
   padding: 0;
   border: 1px solid var(--border);
@@ -700,8 +700,8 @@ a.channel-name:hover { color: var(--accent-text); text-decoration: none; }
 .drawer {
   position: fixed;
   inset: 0 0 0 auto;
-  width: min(440px, 100vw);
-  max-width: 100vw;
+  width: min(440px, 100%);
+  max-width: 100%;
   height: 100vh;
   max-height: 100vh;
   margin: 0;
@@ -882,9 +882,19 @@ a.channel-name:hover { color: var(--accent-text); text-decoration: none; }
   .kv dd { margin-bottom: 8px; }
   .meta { grid-template-columns: 1fr 1fr; }
   .meta-cell { border-bottom: 1px solid var(--border-soft); }
-  .dialog { width: calc(100vw - 20px); max-height: calc(100vh - 24px); }
+  .dialog {
+    width: calc(100% - 24px);
+    max-width: 560px;
+    margin-inline: auto;
+    max-height: calc(100vh - 24px);
+  }
   .dialog form { max-height: calc(100vh - 24px); }
-  .drawer { width: 100vw; border-left: 0; }
+  .drawer { width: 100%; border-left: 0; }
+  .channels-table { table-layout: fixed; }
+  .channels-table th:nth-child(2) { width: auto; }
+  .channels-table th:nth-child(4) { width: 88px; }
+  .channels-table .cell-sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .channel-name { max-width: 100%; }
   .page-actions .btn { flex: 1 1 auto; }
   .tab { padding: 0 9px; font-size: 12.5px; }
   th, td { padding: 0 10px; }

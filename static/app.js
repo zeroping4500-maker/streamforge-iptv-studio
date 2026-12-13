@@ -674,7 +674,7 @@
         if (playlist) {
           await api('/api/playlists/' + encodeURIComponent(playlist.id), { method: 'PATCH', body });
           toast('Playlist updated.');
-          if (state.detail && state.detail.playlist.id === playlist.id) { await loadDetail(playlist.id); drawDetail(); }
+          if (state.detail && state.detail.playlist.id === playlist.id) await refreshDetail(playlist.id);
           else await route();
         } else {
           const created = await api('/api/playlists', { method: 'POST', body });
@@ -713,7 +713,7 @@
     if (!ok) return;
     await api('/api/playlists/' + encodeURIComponent(playlist.id) + '/share/rotate', { method: 'POST' });
     toast('A new subscription link was generated.');
-    if (state.detail && state.detail.playlist.id === playlist.id) { await loadDetail(playlist.id); drawDetail(); }
+    if (state.detail && state.detail.playlist.id === playlist.id) await refreshDetail(playlist.id);
     else await route();
   }
 
@@ -756,36 +756,55 @@
   }
 
   async function loadDetail(id) {
+    const detail = state.detail;
     const [playlistData, categoryData] = await Promise.all([
       api('/api/playlists/' + encodeURIComponent(id)),
       api('/api/playlists/' + encodeURIComponent(id) + '/categories')
     ]);
-    state.detail.playlist = playlistData.playlist;
-    state.detail.categories = categoryData.items || [];
+    // The user can open another page while the request runs. Then state.detail
+    // is a new object, and this result must be dropped.
+    if (state.detail !== detail) return false;
+    detail.playlist = playlistData.playlist;
+    detail.categories = categoryData.items || [];
     await loadChannels();
-    pageEl.setAttribute('data-playlist', playlistData.playlist.name);
+    if (state.detail === detail) pageEl.setAttribute('data-playlist', playlistData.playlist.name);
+    return true;
+  }
+
+  // Reload the open playlist, then redraw only if it is still on screen.
+  async function refreshDetail(id) {
+    const detail = state.detail;
+    if (!detail || !detail.playlist) return;
+    const current = detail.playlist.id;
+    if (id && id !== current) return;
+    await loadDetail(current);
+    if (state.detail !== detail) return;
+    drawDetail();
   }
 
   async function loadChannels() {
     if (!state.detail || !state.detail.playlist) return;
-    const filters = state.detail.filters;
+    const detail = state.detail;
+    const filters = detail.filters;
     const params = new URLSearchParams({
       limit: '50', offset: String((filters.page - 1) * 50), sort: filters.sort
     });
     if (filters.q) params.set('q', filters.q);
     if (filters.category) params.set('category', filters.category);
     if (filters.status) params.set('status', filters.status);
-    const data = await api('/api/playlists/' + encodeURIComponent(state.detail.playlist.id) + '/channels?' + params.toString());
+    const data = await api('/api/playlists/' + encodeURIComponent(detail.playlist.id) + '/channels?' + params.toString());
+    if (state.detail !== detail) return;
     if (!data.items.length && data.total > 0 && filters.page > 1) {
       filters.page -= 1;
       return loadChannels();
     }
-    state.detail.channels = data;
-    state.detail.selected.clear();
-    if (state.detail.tab === 'channels') drawChannelRows();
+    detail.channels = data;
+    detail.selected.clear();
+    if (detail.tab === 'channels') drawChannelRows();
   }
 
   function drawDetail() {
+    if (!state.detail || !state.detail.playlist) return;
     const playlist = state.detail.playlist;
     const tab = state.detail.tab;
     const categories = state.detail.categories.length;
@@ -986,8 +1005,7 @@
         if (button) busy(button, false);
       }
     }
-    await loadDetail(state.detail.playlist.id);
-    drawDetail();
+    await refreshDetail();
   }
 
   // ---------------------------------------------------------------------
@@ -1010,6 +1028,7 @@
   }
 
   function renameCategory(name) {
+    const playlistId = state.detail && state.detail.playlist ? state.detail.playlist.id : '';
     openDialog({
       title: 'Rename category',
       subtitle: name,
@@ -1019,27 +1038,27 @@
       onSubmit: async (form) => {
         const next = form.elements.name.value.trim();
         if (!next) throw new Error('Enter a category name.');
-        await api('/api/playlists/' + encodeURIComponent(state.detail.playlist.id) + '/categories/rename',
+        await api('/api/playlists/' + encodeURIComponent(playlistId) + '/categories/rename',
           { method: 'POST', body: { from: name, to: next } });
         toast('Category renamed.');
-        await loadDetail(state.detail.playlist.id);
-        drawDetail();
+        await refreshDetail(playlistId);
       }
     });
   }
 
   async function deleteCategory(name) {
+    const playlistId = state.detail && state.detail.playlist ? state.detail.playlist.id : '';
+    if (!playlistId) return;
     const ok = await confirmDialog({
       title: 'Delete category',
       message: 'Delete the category "' + name + '" and every channel in it?',
       confirmLabel: 'Delete category'
     });
     if (!ok) return;
-    await api('/api/playlists/' + encodeURIComponent(state.detail.playlist.id) + '/categories/delete',
+    await api('/api/playlists/' + encodeURIComponent(playlistId) + '/categories/delete',
       { method: 'POST', body: { name } });
     toast('Category deleted.');
-    await loadDetail(state.detail.playlist.id);
-    drawDetail();
+    await refreshDetail(playlistId);
   }
 
   // ---------------------------------------------------------------------
@@ -1106,8 +1125,7 @@
       try {
         await api('/api/playlists/' + encodeURIComponent(state.detail.playlist.id), { method: 'PATCH', body });
         toast('Playlist updated.');
-        await loadDetail(state.detail.playlist.id);
-        drawDetail();
+        await refreshDetail();
       } catch (error) {
         toast(error.message, 'error');
         busy(button, false);
@@ -1170,8 +1188,7 @@
           await api('/api/playlists/' + encodeURIComponent(playlistId) + '/channels', { method: 'POST', body });
           toast('Channel added.');
         }
-        await loadDetail(state.detail.playlist.id);
-        drawDetail();
+        await refreshDetail();
       }
     });
   }
@@ -1245,8 +1262,7 @@
           const summary = result.summary;
           toast(`Imported ${summary.imported} channels. ${summary.duplicates} duplicates skipped.`);
           closeDialog();
-          await loadDetail(playlistId);
-          drawDetail();
+          await refreshDetail(playlistId);
         } catch (error) {
           errorBox.textContent = error.message;
           errorBox.hidden = false;
@@ -1317,7 +1333,7 @@
           <div class="category-list">${categories}</div>
           <p class="hint"><button type="button" class="link-btn" data-act="toggle-all-categories">Select all / none</button></p></div>` : ''}
         <p class="hint">${data.sample.length ? 'Sample: ' + data.sample.slice(0, 5).map((c) => esc(c.name)).join(', ') : ''}</p>`;
-      submit.textContent = 'Import ' + data.new + ' channels';
+      submit.textContent = 'Import ' + plural(data.new, 'channel');
       $$('#import-step-2 [data-act="toggle-all-categories"]').forEach((button) => {
         button.addEventListener('click', () => {
           const boxes = $$('#import-step-2 input[name="import-cat"]');
@@ -1577,7 +1593,7 @@
         <div class="meta-cell"><div class="meta-label">Unknown</div><div class="meta-value">${fmtCount(data.status_counts.unknown)}</div>
           <div class="meta-note">never checked or stale</div></div>
         <div class="meta-cell"><div class="meta-label">Last check</div><div class="meta-value small">${last ? fmtAgo(last.ran_at) : 'Never'}</div>
-          <div class="meta-note">${last ? fmtCount(last.total_checked) + ' channels checked' : 'Run a check to start'}</div></div>`;
+          <div class="meta-note">${last ? plural(last.total_checked, 'channel') + ' checked' : 'Run a check to start'}</div></div>`;
     } catch (error) { /* summary is optional */ }
   }
 
@@ -1654,8 +1670,7 @@
       const region = $('#job-region');
       if (region) region.innerHTML = '';
       toast(`Check finished: ${job.online} online, ${job.offline} offline, ${job.unknown} unknown.`);
-      await loadDetail(playlistId);
-      drawDetail();
+      await refreshDetail(playlistId);
     } catch (error) {
       busy(button, false);
       const region = $('#job-region');
@@ -1959,8 +1974,7 @@
           try {
             await api('/api/channels/' + encodeURIComponent(channel.id) + '/toggle', { method: 'POST', body: { enabled: !channel.enabled } });
             toast(channel.enabled ? 'Channel disabled.' : 'Channel enabled.');
-            await loadDetail(channel.playlist_id);
-            drawDetail();
+            await refreshDetail(channel.playlist_id);
           } catch (error) { toast(error.message, 'error'); }
         } },
         'sep',
@@ -1970,8 +1984,7 @@
           try {
             await api('/api/channels/' + encodeURIComponent(channel.id), { method: 'DELETE' });
             toast('Channel deleted.');
-            await loadDetail(channel.playlist_id);
-            drawDetail();
+            await refreshDetail(channel.playlist_id);
           } catch (error) { toast(error.message, 'error'); }
         } }
       ]);
