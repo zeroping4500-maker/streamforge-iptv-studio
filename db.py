@@ -1,15 +1,12 @@
-"""PostgreSQL data layer for ZEMYIPTV (Neon).
+"""PostgreSQL storage for ZEMYIPTV.
 
-The application was written against SQLite. This module keeps the same
-``with get_db() as conn: conn.execute("... ?", params)`` style but runs every
-statement on PostgreSQL, so the rest of the codebase did not have to change.
-
-Everything is configured through environment variables (see .env.example):
-``DATABASE_URL`` is required; ``NEON_AUTH_*`` is read by auth.py.
+The application talks to Neon Postgres through a small connection pool. Every
+statement is parameterised. The schema matches the tables the application has
+always used, so existing playlists, channels and accounts are preserved;
+``init_schema()`` only adds tables, indexes and columns.
 """
 
 import os
-import re
 import threading
 import time
 
@@ -48,6 +45,10 @@ def load_env(path: str = None) -> None:
             pass
 
 
+class DatabaseUnavailable(RuntimeError):
+    """Raised when no database is configured or reachable."""
+
+
 def database_url() -> str:
     load_env()
     return (os.environ.get("DATABASE_URL") or "").strip()
@@ -57,198 +58,62 @@ def configured() -> bool:
     return bool(database_url())
 
 
-# ---------------------------------------------------------------------------
-# SQL translation: SQLite dialect -> PostgreSQL dialect
-# ---------------------------------------------------------------------------
-
-_PRAGMA = re.compile(r"^\s*pragma\b", re.IGNORECASE)
-_ROWID = re.compile(r"\browid\b", re.IGNORECASE)
-
-
-def _split_quoted(sql: str):
-    """Yield (segment, is_quoted) so rewrites never touch string literals."""
-    buf, quote, i = [], None, 0
-    while i < len(sql):
-        ch = sql[i]
-        if quote:
-            buf.append(ch)
-            if ch == quote:
-                if i + 1 < len(sql) and sql[i + 1] == quote:  # escaped ''
-                    buf.append(sql[i + 1])
-                    i += 1
-                else:
-                    quote = None
-            i += 1
-            continue
-        if ch in ("'", '"'):
-            if buf:
-                yield "".join(buf), False
-                buf = []
-            quote = ch
-            buf.append(ch)
-            i += 1
-            continue
-        buf.append(ch)
-        i += 1
-    if buf:
-        yield "".join(buf), False
+def _dsn() -> str:
+    url = database_url()
+    if not url:
+        raise DatabaseUnavailable(
+            "DATABASE_URL is not set. Add your Postgres connection string to the "
+            "environment (see .env.example)."
+        )
+    return url
 
 
-def to_pg(sql: str, escape_percent: bool = False):
-    """Translate a SQLite statement to PostgreSQL. Returns None for no-ops."""
-    if _PRAGMA.match(sql):
-        return None
-    or_ignore = bool(re.search(r"\bINSERT\s+OR\s+IGNORE\b", sql, re.IGNORECASE))
-    parts = []
-    for chunk, quoted in _split_quoted(sql):
-        if quoted:
-            parts.append(chunk)
-            continue
-        if escape_percent:
-            chunk = chunk.replace("%", "%%")
-        chunk = chunk.replace("?", "%s")
-        chunk = _ROWID.sub("id", chunk)
-        chunk = re.sub(r"\bINSERT\s+OR\s+IGNORE\s+INTO\b", "INSERT INTO", chunk, flags=re.IGNORECASE)
-        parts.append(chunk)
-    out = "".join(parts)
-    if or_ignore and "ON CONFLICT" not in out.upper():
-        out = out.rstrip().rstrip(";") + " ON CONFLICT DO NOTHING"
-    return out
-
-
-def _escape_percent(sql: str) -> str:
-    return sql.replace("%", "%%")
-
-
-class Row(dict):
-    """dict-like result row that also supports positional access like sqlite3.Row."""
-
-    __slots__ = ("_values",)
-
-    def __init__(self, mapping):
-        super().__init__(mapping)
-        self._values = tuple(mapping.values())
-
-    def __getitem__(self, key):
-        if isinstance(key, int):
-            return self._values[key]
-        return dict.__getitem__(self, key)
-
-    def __getattr__(self, name):
-        try:
-            return self[name]
-        except KeyError:
-            raise AttributeError(name)
-
-
-class _EmptyCursor:
-    def fetchone(self):
-        return None
-
-    def fetchall(self):
-        return []
-
-    def fetchmany(self, size=None):
-        return []
-
-    @property
-    def rowcount(self):
-        return 0
-
-    def __iter__(self):
-        return iter(())
-
-    def close(self):
-        pass
-
-
-class Cursor:
-    def __init__(self, raw):
-        self._raw = raw
-
-    def _row(self, item):
-        if item is None:
-            return None
-        return Row(item)
-
-    def fetchone(self):
-        return self._row(self._raw.fetchone())
-
-    def fetchall(self):
-        return [self._row(r) for r in self._raw.fetchall()]
-
-    def fetchmany(self, size=None):
-        rows = self._raw.fetchmany(size) if size else self._raw.fetchmany()
-        return [self._row(r) for r in rows]
-
-    @property
-    def rowcount(self):
-        return self._raw.rowcount
-
-    def __iter__(self):
-        for item in self._raw:
-            yield self._row(item)
-
-    def close(self):
-        try:
-            self._raw.close()
-        except Exception:
-            pass
+def _int_env(name: str, default: int) -> int:
+    try:
+        return max(1, int(os.environ.get(name, "") or default))
+    except ValueError:
+        return default
 
 
 class Connection:
-    """Thin sqlite3-compatible facade over one psycopg2 connection."""
+    """One pooled connection. Commits on success, rolls back on error."""
 
-    def __init__(self, raw, releaser=None):
+    def __init__(self, raw, releaser):
         self._raw = raw
         self._releaser = releaser
-        self._broken = False
-        self._in_tx = False
+        self._done = False
 
-    # -- statement execution ------------------------------------------------
-    def _execute(self, sql, params, many=False):
-        has_params = bool(params)
-        pg_sql = to_pg(sql, escape_percent=has_params)
-        if pg_sql is None:
-            return _EmptyCursor()
+    def execute(self, sql: str, params=()):
         cur = self._raw.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
         try:
-            if many:
-                seq = [tuple(p) for p in (params or [])]
-                if not seq:
-                    return Cursor(cur)
-                psycopg2.extras.execute_batch(cur, pg_sql, seq, page_size=200)
-            elif has_params:
-                cur.execute(pg_sql, tuple(params))
-            else:
-                cur.execute(pg_sql)
-        except psycopg2.ProgrammingError as exc:
-            # SQLite is loosely typed; retry once with text params before failing.
-            if has_params and "operator does not exist" in str(exc):
-                cur.close()
-                cur = self._raw.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
-                text_params = tuple(None if p is None else str(p) for p in params)
-                cur.execute(pg_sql, text_params)
-            else:
-                cur.close()
-                raise
+            cur.execute(sql, tuple(params) if params else None)
         except Exception:
             cur.close()
             raise
-        return Cursor(cur)
+        return cur
 
-    def execute(self, sql, params=()):
-        return self._execute(sql, params)
+    def executemany(self, sql: str, rows, page_size: int = 200):
+        cur = self._raw.cursor()
+        try:
+            psycopg2.extras.execute_batch(cur, sql, [tuple(r) for r in rows], page_size=page_size)
+        except Exception:
+            cur.close()
+            raise
+        return cur
 
-    def executemany(self, sql, seq_of_params):
-        return self._execute(sql, seq_of_params, many=True)
+    def execute_values(self, sql: str, rows, page_size: int = 500):
+        """Bulk insert with ``VALUES %s`` in the statement template."""
+        rows = [tuple(r) for r in rows]
+        if not rows:
+            return None
+        cur = self._raw.cursor()
+        try:
+            psycopg2.extras.execute_values(cur, sql, rows, page_size=page_size)
+        except Exception:
+            cur.close()
+            raise
+        return cur
 
-    def executescript(self, script):
-        for statement in [s.strip() for s in script.split(";")]:
-            if statement:
-                self.execute(statement)
-
-    # -- transaction control ------------------------------------------------
     def commit(self):
         self._raw.commit()
 
@@ -259,6 +124,9 @@ class Connection:
         self._release()
 
     def _release(self):
+        if self._done:
+            return
+        self._done = True
         if self._releaser is not None:
             try:
                 self._releaser(self._raw)
@@ -283,30 +151,13 @@ class Connection:
                 self._raw.rollback()
             except Exception:
                 pass
-            self._broken = True
         finally:
             self._release()
         return False
 
 
-# ---------------------------------------------------------------------------
-# Pool
-# ---------------------------------------------------------------------------
-
 _POOL = None
 _POOL_LOCK = threading.Lock()
-POOL_MIN = int(os.environ.get("PG_POOL_MIN", "1") or 1)
-POOL_MAX = int(os.environ.get("PG_POOL_MAX", "8") or 8)
-
-
-def _dsn() -> str:
-    url = database_url()
-    if not url:
-        raise RuntimeError(
-            "DATABASE_URL is not set. Add your Neon Postgres connection string "
-            "to the environment (see .env.example)."
-        )
-    return url
 
 
 def _get_pool():
@@ -315,67 +166,58 @@ def _get_pool():
         return _POOL
     with _POOL_LOCK:
         if _POOL is None:
-            _POOL = pg_pool.ThreadedConnectionPool(
-                POOL_MIN,
-                POOL_MAX,
-                dsn=_dsn(),
-                connect_timeout=15,
-                keepalives=1,
-                keepalives_idle=30,
-                keepalives_interval=10,
-                keepalives_count=3,
-                application_name="zemyiptv",
-            )
+            try:
+                _POOL = pg_pool.ThreadedConnectionPool(
+                    _int_env("PG_POOL_MIN", 1),
+                    _int_env("PG_POOL_MAX", 8),
+                    dsn=_dsn(),
+                    connect_timeout=15,
+                    keepalives=1,
+                    keepalives_idle=30,
+                    keepalives_interval=10,
+                    keepalives_count=3,
+                    application_name="zemyiptv",
+                )
+            except psycopg2.Error as exc:
+                raise DatabaseUnavailable(f"Cannot reach the database: {exc}") from exc
     return _POOL
-
-
-def _acquire():
-    pool = _get_pool()
-    try:
-        return pool.getconn()
-    except pg_pool.PoolError:
-        time.sleep(0.2)
-        return pool.getconn()
-
-
-def _discard(raw):
-    try:
-        _POOL.putconn(raw, close=True)
-    except Exception:
-        try:
-            raw.close()
-        except Exception:
-            pass
-
-
-def get_db():
-    """Context manager returning a sqlite3-like connection backed by Postgres."""
-    raw = _acquire()
-    conn = Connection(raw, releaser=_put_back)
-    try:
-        raw.cursor().execute("SELECT 1")
-    except Exception:
-        _discard(raw)
-        raw = _acquire()
-        conn = Connection(raw, releaser=_put_back)
-    return conn
 
 
 def _put_back(raw):
     try:
         raw.rollback()
-    except Exception:
-        _discard(raw)
-        return
-    try:
         _POOL.putconn(raw)
     except Exception:
-        _discard(raw)
+        try:
+            _POOL.putconn(raw, close=True)
+        except Exception:
+            try:
+                raw.close()
+            except Exception:
+                pass
+
+
+def get_db() -> Connection:
+    """Return a pooled connection as a context manager."""
+    pool = _get_pool()
+    raw = None
+    for attempt in (1, 2):
+        try:
+            raw = pool.getconn()
+            break
+        except pg_pool.PoolError:
+            if attempt == 2:
+                raise DatabaseUnavailable("The database connection pool is exhausted.")
+            time.sleep(0.2)
+    return Connection(raw, releaser=_put_back)
 
 
 def connect():
-    """Direct connection for scripts and one-off work (no pooling)."""
-    return psycopg2.connect(_dsn(), connect_timeout=20, application_name="zemyiptv-script")
+    """Direct connection for scripts, jobs and advisory locks (not pooled)."""
+    try:
+        return psycopg2.connect(_dsn(), connect_timeout=20, application_name="zemyiptv-job")
+    except psycopg2.Error as exc:
+        raise DatabaseUnavailable(f"Cannot reach the database: {exc}") from exc
 
 
 # ---------------------------------------------------------------------------
@@ -410,10 +252,10 @@ CREATE TABLE IF NOT EXISTS channels (
     fail_count INTEGER DEFAULT 0,
     last_error TEXT DEFAULT '',
     enabled INTEGER DEFAULT 1,
-    position INTEGER DEFAULT 0
+    position INTEGER DEFAULT 0,
+    source_id TEXT DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_channels_playlist ON channels(playlist_id, position);
-CREATE INDEX IF NOT EXISTS idx_channels_name ON channels(lower(name));
 
 CREATE TABLE IF NOT EXISTS health_logs (
     id TEXT PRIMARY KEY,
@@ -430,12 +272,13 @@ CREATE TABLE IF NOT EXISTS provider_sources (
     name TEXT NOT NULL,
     url TEXT NOT NULL,
     badge TEXT NOT NULL,
-    provider_type TEXT NOT NULL DEFAULT 'fast_platform',
+    provider_type TEXT NOT NULL DEFAULT 'm3u',
     channel_count INTEGER DEFAULT 0,
     last_synced_at BIGINT DEFAULT 0,
     enabled INTEGER DEFAULT 1,
     is_system INTEGER DEFAULT 0,
-    position INTEGER DEFAULT 0
+    position INTEGER DEFAULT 0,
+    last_error TEXT DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS channel_sources (
@@ -488,16 +331,63 @@ CREATE TABLE IF NOT EXISTS admin_audit (
 CREATE INDEX IF NOT EXISTS idx_admin_audit_at ON admin_audit(at DESC);
 """
 
+# Additive migrations only: existing rows and columns are never dropped.
+MIGRATIONS = (
+    "ALTER TABLE playlists ADD COLUMN IF NOT EXISTS share_version INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE channels ADD COLUMN IF NOT EXISTS source_id TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE provider_sources ADD COLUMN IF NOT EXISTS last_error TEXT NOT NULL DEFAULT ''",
+    "CREATE INDEX IF NOT EXISTS idx_channels_playlist_position ON channels(playlist_id, position, id)",
+    "CREATE INDEX IF NOT EXISTS idx_channels_source ON channels(source_id)",
+)
+
 
 def init_schema() -> None:
     with get_db() as conn:
-        conn.executescript(SCHEMA_SQL)
+        conn.execute(SCHEMA_SQL)
+        for statement in MIGRATIONS:
+            conn.execute(statement)
 
 
 def health() -> dict:
     try:
         with get_db() as conn:
             row = conn.execute("SELECT current_database() AS db, version() AS v").fetchone()
-        return {"storage": "postgres", "database": row["db"], "version": row["v"].split(" ")[1]}
-    except Exception as exc:  # pragma: no cover - reported to the health endpoint
+        return {
+            "storage": "postgres",
+            "database": row["db"],
+            "version": (row["v"] or "").split(" ")[1] if row["v"] else "",
+        }
+    except Exception as exc:  # reported by the health endpoint, never raised
         return {"storage": "unavailable", "error": str(exc)[:200]}
+
+
+# ---------------------------------------------------------------------------
+# Advisory lock for scheduled jobs (one run at a time across processes)
+# ---------------------------------------------------------------------------
+
+def acquire_job_lock(name: str):
+    """Return a dedicated connection holding a session advisory lock, or None."""
+    try:
+        raw = connect()
+        cur = raw.cursor()
+        cur.execute("SELECT pg_try_advisory_lock(hashtext(%s))", (name,))
+        got = cur.fetchone()[0]
+        cur.close()
+        if got:
+            return raw
+        raw.close()
+    except Exception:
+        return None
+    return None
+
+
+def release_job_lock(raw) -> None:
+    if raw is None:
+        return
+    try:
+        cur = raw.cursor()
+        cur.execute("SELECT pg_advisory_unlock_all()")
+        cur.close()
+        raw.close()
+    except Exception:
+        pass

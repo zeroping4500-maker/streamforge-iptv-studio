@@ -1,14 +1,10 @@
-version: '3.8'
-
 services:
-  iptv-studio:
+  app:
     build: .
-    container_name: streamforge-iptv-studio
-    restart: always
+    restart: unless-stopped
     ports:
       - "8765:8080"
+    env_file:
+      - .env
     environment:
       - PORT=8080
-      - PYTHONUNBUFFERED=1
-    volumes:
-      - ./data:/app/data

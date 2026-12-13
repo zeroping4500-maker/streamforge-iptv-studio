@@ -1,20 +1,13 @@
-"""Neon Auth integration for the ZEMYIPTV admin panel.
+"""Neon Auth sign-in, server-side sessions and admin permissions.
 
-Sign-in is delegated to Neon Auth (email one-time code or Google). The browser
-receives a token from Neon Auth, posts it to this server, and the server:
-
-1. verifies the token (EdDSA signature against the project JWKS, expiry and
-   issuer) or, for an opaque session token, checks it against
-   ``neon_auth.session`` in the database;
-2. confirms the account exists in ``neon_auth."user"`` and holds admin
-   permission in ``public.admin_users`` (or the Neon Auth ``admin`` role);
-3. issues its own HttpOnly session cookie that is validated on every request.
-
-Nothing about a user's password or one-time code ever reaches this server.
+The browser never talks to Neon Auth directly. It posts the email and the code
+to this server, which exchanges them for a Neon Auth token, verifies the token
+(JWKS signature and expiry for a JWT, or the ``neon_auth.session`` row for an
+opaque token), checks the account's admin permission, and sets an HttpOnly
+same-site session cookie.
 """
 
 import base64
-import hashlib
 import hashlib
 import hmac
 import json
@@ -51,14 +44,12 @@ def _env(name, default=""):
 
 
 def base_url() -> str:
-    return _env("NEON_AUTH_BASE_URL", "https://ep-lingering-fire-bet1noj3.neonauth.c-9.us-east-2.aws.neon.tech/neondb/auth").rstrip("/")
+    return _env("NEON_AUTH_BASE_URL").rstrip("/")
 
 
 def jwks_url() -> str:
     explicit = _env("NEON_AUTH_JWKS_URL")
-    if explicit:
-        return explicit
-    return base_url() + "/.well-known/jwks.json"
+    return explicit or (base_url() + "/.well-known/jwks.json" if base_url() else "")
 
 
 def app_name() -> str:
@@ -77,33 +68,22 @@ def enabled() -> bool:
 
 
 def public_config() -> dict:
-    # Deliberately no baseUrl: the browser never learns where Neon Auth lives;
-    # every auth call goes through the server-side proxy endpoints in admin.py.
-    return {
-        "enabled": enabled(),
-        "appName": app_name(),
-        "methods": ["email_otp", "google"],
-    }
+    return {"enabled": enabled(), "appName": app_name(), "method": "email_otp"}
 
 
 # ---------------------------------------------------------------------------
-# Server-side Neon Auth proxy (the browser never talks to Neon Auth directly)
+# Neon Auth server-side proxy
 # ---------------------------------------------------------------------------
 
-def _neon_headers(extra=None):
+def neon_request(path, payload=None, method="POST", timeout=10):
+    """Call the Neon Auth API. Returns (status, parsed body, set-cookie list)."""
+    if not base_url():
+        raise AuthError(503, "auth_not_configured", "NEON_AUTH_BASE_URL is not set")
     headers = {
         "Content-Type": "application/json",
         "User-Agent": "zemyiptv-admin/1.0",
         "Accept": "application/json",
     }
-    if extra:
-        headers.update(extra)
-    return headers
-
-
-def neon_request(path, payload=None, method="POST", cookie_header=None, timeout=10):
-    """Call the Neon Auth server API. Returns (status, parsed body or None, set-cookie list)."""
-    headers = _neon_headers({"Cookie": cookie_header} if cookie_header else None)
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     req = urllib.request.Request(base_url() + path, headers=headers, method=method, data=data)
     try:
@@ -112,7 +92,7 @@ def neon_request(path, payload=None, method="POST", cookie_header=None, timeout=
             cookies = resp.headers.get_all("Set-Cookie") or []
     except urllib.error.HTTPError as exc:
         status, raw = exc.code, exc.read()
-        cookies = exc.headers.get_all("Set-Cookie") or [] if exc.headers else []
+        cookies = (exc.headers.get_all("Set-Cookie") or []) if exc.headers else []
     except Exception as exc:
         raise AuthError(503, "auth_service_unreachable", f"Authentication service unreachable: {exc}")
     try:
@@ -143,57 +123,45 @@ def _neon_error(status, body, fallback):
 
 
 def send_otp(email):
-    status, body, _ = neon_request("/email-otp/send-verification-otp", {"email": email, "type": "sign-in"})
+    status, body, _ = neon_request(
+        "/email-otp/send-verification-otp", {"email": email, "type": "sign-in"}
+    )
     if status != 200:
         raise _neon_error(status, body, "The code could not be sent")
     return True
 
 
 def verify_otp(email, otp):
-    """Exchange an emailed code for a Neon Auth session token (server-side only)."""
-    status, body, cookies = neon_request("/sign-in/email-otp", {"email": email, "otp": otp})
+    """Exchange an emailed code for a Neon Auth token (server-side only)."""
+    status, body, _cookies = neon_request("/sign-in/email-otp", {"email": email, "otp": otp})
     token = _session_token(body)
-    if status == 200 and not token and cookies:
-        # The session arrived as cookies instead of a JSON token: replay them
-        # server-side against get-session to recover the token.
-        jar = "; ".join(c.split(";")[0] for c in cookies)
-        status2, body2, _ = neon_request("/get-session", method="GET", cookie_header=jar, timeout=8)
-        token = _session_token(body2)
     if status != 200 or not token:
         raise _neon_error(status, body, "That code was not accepted")
     return token
 
 
-def google_signin_url(origin):
-    status, body, _ = neon_request("/sign-in/social", {"provider": "google", "callbackURL": origin + "/admin"})
-    url = body.get("url") if isinstance(body, dict) else None
-    if status != 200 or not url:
-        raise _neon_error(status, body, "Google sign-in is not available right now")
-    return url
-
+# ---------------------------------------------------------------------------
+# Share links for IPTV players (no browser cookie)
+# ---------------------------------------------------------------------------
 
 def _share_secret():
     raw = _env("ZEMY_ADMIN_SECRET") or _env("DATABASE_URL") or "zemyiptv"
     return hashlib.sha256(("zemy-share:" + raw).encode("utf-8")).digest()
 
 
-def share_token(scope):
-    """Stable key that lets an IPTV player fetch one playlist without signing in."""
-    return hmac.new(_share_secret(), str(scope).encode("utf-8"), hashlib.sha256).hexdigest()[:24]
+def share_token(scope, version=0) -> str:
+    """Stable key for one playlist. Bumping the version revokes old links."""
+    message = f"{scope}:{int(version or 0)}".encode("utf-8")
+    return hmac.new(_share_secret(), message, hashlib.sha256).hexdigest()[:24]
 
 
-def share_token_valid(scope, token):
+def share_token_valid(scope, token, version=0) -> bool:
     candidate = (token or "").strip()
-    return bool(candidate) and hmac.compare_digest(share_token(scope), candidate)
-
-
-def get_session_url():
-    """The auth host's session endpoint: what the panel reads after Google returns."""
-    return base_url() + "/get-session"
+    return bool(candidate) and hmac.compare_digest(share_token(scope, version), candidate)
 
 
 # ---------------------------------------------------------------------------
-# JWKS / token verification
+# Token verification
 # ---------------------------------------------------------------------------
 
 _JWKS_LOCK = threading.Lock()
@@ -201,8 +169,7 @@ _JWKS_CACHE = {"keys": {}, "fetched_at": 0.0}
 
 
 def _b64url_decode(value: str) -> bytes:
-    padding = "=" * (-len(value) % 4)
-    return base64.urlsafe_b64decode(value + padding)
+    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
 
 
 def _fetch_jwks(force: bool = False) -> dict:
@@ -210,7 +177,10 @@ def _fetch_jwks(force: bool = False) -> dict:
         fresh = (time.time() - _JWKS_CACHE["fetched_at"]) < JWKS_TTL
         if _JWKS_CACHE["keys"] and fresh and not force:
             return dict(_JWKS_CACHE["keys"])
-        req = urllib.request.Request(jwks_url(), headers={"User-Agent": "zemyiptv-admin/1.0", "Accept": "application/json"})
+        url = jwks_url()
+        if not url:
+            raise AuthError(503, "auth_not_configured", "Neon Auth is not configured")
+        req = urllib.request.Request(url, headers={"User-Agent": "zemyiptv-admin/1.0", "Accept": "application/json"})
         try:
             with urllib.request.urlopen(req, timeout=8) as resp:
                 payload = json.loads(resp.read().decode("utf-8"))
@@ -223,10 +193,11 @@ def _fetch_jwks(force: bool = False) -> dict:
             if jwk.get("kty") != "OKP" or jwk.get("crv") != "Ed25519":
                 continue
             try:
-                key = Ed25519PublicKey.from_public_bytes(_b64url_decode(jwk["x"]))
+                keys[jwk.get("kid") or ""] = Ed25519PublicKey.from_public_bytes(
+                    _b64url_decode(jwk["x"])
+                )
             except Exception:
                 continue
-            keys[jwk.get("kid") or ""] = key
         _JWKS_CACHE["keys"] = keys
         _JWKS_CACHE["fetched_at"] = time.time()
         return dict(keys)
@@ -245,20 +216,17 @@ def _allowed_issuers() -> set:
 
 
 def verify_jwt(token: str) -> dict:
-    """Verify a Neon Auth JWT and return its claims, or raise AuthError."""
     try:
         header = jwt.get_unverified_header(token)
     except jwt.InvalidTokenError:
         raise AuthError(401, "invalid_token", "Malformed token")
-    alg = header.get("alg")
-    if alg != "EdDSA":
+    if header.get("alg") != "EdDSA":
         raise AuthError(401, "invalid_token", "Unsupported token algorithm")
     kid = header.get("kid") or ""
     keys = _fetch_jwks()
     key = keys.get(kid)
     if key is None:
-        keys = _fetch_jwks(force=True)
-        key = keys.get(kid)
+        key = _fetch_jwks(force=True).get(kid)
     if key is None:
         raise AuthError(401, "invalid_token", "Token was not signed by this project")
     try:
@@ -283,15 +251,22 @@ def looks_like_jwt(token: str) -> bool:
     return token.count(".") == 2 and len(token) > 40
 
 
+def _neon_user(user_id: str):
+    with db.get_db() as conn:
+        return conn.execute(
+            'SELECT email, name, role AS neon_role, banned FROM neon_auth."user" WHERE id = %s',
+            (user_id,),
+        ).fetchone()
+
+
 def _user_from_opaque_token(token: str) -> dict:
-    """Validate a Neon Auth session token directly in the database."""
     with db.get_db() as conn:
         row = conn.execute(
             """
             SELECT s."userId" AS user_id, u.email, u.name, u.role AS neon_role, u.banned
               FROM neon_auth.session s
               JOIN neon_auth."user" u ON u.id = s."userId"
-             WHERE s.token = ? AND s."expiresAt" > now()
+             WHERE s.token = %s AND s."expiresAt" > now()
              LIMIT 1
             """,
             (token,),
@@ -300,7 +275,12 @@ def _user_from_opaque_token(token: str) -> dict:
         raise AuthError(401, "invalid_token", "Session token is unknown or expired")
     if row["banned"]:
         raise AuthError(403, "account_suspended", "This account is suspended")
-    return {"user_id": str(row["user_id"]), "email": row["email"], "name": row["name"] or "", "neon_role": row["neon_role"] or ""}
+    return {
+        "user_id": str(row["user_id"]),
+        "email": row["email"],
+        "name": row["name"] or "",
+        "neon_role": row["neon_role"] or "",
+    }
 
 
 def identity_from_token(token: str) -> dict:
@@ -312,29 +292,29 @@ def identity_from_token(token: str) -> dict:
         user_id = str(claims.get("sub") or "")
         if not user_id:
             raise AuthError(401, "invalid_token", "Token has no subject")
-        with db.get_db() as conn:
-            row = conn.execute(
-                'SELECT email, name, role AS neon_role, banned FROM neon_auth."user" WHERE id = ?',
-                (user_id,),
-            ).fetchone()
+        row = _neon_user(user_id)
         if not row:
             raise AuthError(403, "no_account", "No Neon Auth account matches this token")
         if row["banned"]:
             raise AuthError(403, "account_suspended", "This account is suspended")
-        return {"user_id": user_id, "email": row["email"], "name": row["name"] or "", "neon_role": row["neon_role"] or ""}
+        return {
+            "user_id": user_id,
+            "email": row["email"],
+            "name": row["name"] or "",
+            "neon_role": row["neon_role"] or "",
+        }
     return _user_from_opaque_token(token)
 
 
 # ---------------------------------------------------------------------------
-# Permission model
+# Permissions
 # ---------------------------------------------------------------------------
 
 def admin_permission(user_id: str, email: str, neon_role: str):
-    """Return the granted role, or None when the account may not use the panel."""
     with db.get_db() as conn:
         row = conn.execute(
-            "SELECT role FROM admin_users WHERE user_id = ? OR lower(email) = lower(?) ORDER BY created_at LIMIT 1",
-            (user_id, email),
+            "SELECT role FROM admin_users WHERE user_id = %s OR lower(email) = lower(%s) ORDER BY created_at LIMIT 1",
+            (user_id, email or ""),
         ).fetchone()
     if row and row["role"] in ADMIN_ROLES:
         return row["role"]
@@ -344,7 +324,9 @@ def admin_permission(user_id: str, email: str, neon_role: str):
 
 
 def authorize(identity: dict) -> dict:
-    role = admin_permission(identity["user_id"], identity.get("email", ""), identity.get("neon_role", ""))
+    role = admin_permission(
+        identity["user_id"], identity.get("email", ""), identity.get("neon_role", "")
+    )
     if not role:
         raise AuthError(403, "not_admin", "This account does not have admin access to ZEMYIPTV")
     identity = dict(identity)
@@ -353,7 +335,7 @@ def authorize(identity: dict) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Server-side admin sessions
+# Server-side sessions
 # ---------------------------------------------------------------------------
 
 def _hash(sid: str) -> str:
@@ -368,18 +350,16 @@ def create_session(identity: dict, ip: str = "", user_agent: str = ""):
         conn.execute(
             """
             INSERT INTO admin_sessions (id, user_id, email, created_at, expires_at, last_seen_at, ip, user_agent)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
             """,
-            (_hash(sid), identity["user_id"], identity.get("email", ""), now, expires, now, ip[:64], (user_agent or "")[:300]),
+            (_hash(sid), identity["user_id"], identity.get("email", ""), now, expires, now,
+             ip[:64], (user_agent or "")[:300]),
         )
         conn.execute(
-            "UPDATE admin_users SET last_seen_at = ? WHERE user_id = ? OR lower(email) = lower(?)",
+            "UPDATE admin_users SET last_seen_at = %s WHERE user_id = %s OR lower(email) = lower(%s)",
             (now, identity["user_id"], identity.get("email", "")),
         )
-        conn.execute(
-            "DELETE FROM admin_sessions WHERE expires_at < ?",
-            (now,),
-        )
+        conn.execute("DELETE FROM admin_sessions WHERE expires_at < %s", (now,))
     return sid, expires
 
 
@@ -389,31 +369,28 @@ def load_session(sid: str):
     now = int(time.time())
     with db.get_db() as conn:
         row = conn.execute(
-            "SELECT id, user_id, email, expires_at, last_seen_at FROM admin_sessions WHERE id = ?",
+            "SELECT id, user_id, email, expires_at, last_seen_at FROM admin_sessions WHERE id = %s",
             (_hash(sid),),
         ).fetchone()
         if not row or int(row["expires_at"]) <= now:
             return None
         if now - int(row["last_seen_at"]) > 300:
-            conn.execute("UPDATE admin_sessions SET last_seen_at = ? WHERE id = ?", (now, row["id"]))
+            conn.execute(
+                "UPDATE admin_sessions SET last_seen_at = %s WHERE id = %s", (now, row["id"])
+            )
         user = conn.execute(
-            'SELECT email, name, role AS neon_role, banned FROM neon_auth."user" WHERE id = ?',
+            'SELECT email, name, role AS neon_role, banned FROM neon_auth."user" WHERE id = %s',
             (row["user_id"],),
         ).fetchone()
-    if row:
-        identity = {
-            "user_id": str(row["user_id"]),
-            "email": (user["email"] if user else row["email"]),
-            "name": (user["name"] if user else "") or "",
-            "neon_role": (user["neon_role"] if user else "") or "",
-            "session_expires_at": int(row["expires_at"]),
-        }
-    else:
+    if not user or user["banned"]:
         return None
-    if not user:
-        return None
-    if user["banned"]:
-        return None
+    identity = {
+        "user_id": str(row["user_id"]),
+        "email": user["email"] or row["email"],
+        "name": user["name"] or "",
+        "neon_role": user["neon_role"] or "",
+        "session_expires_at": int(row["expires_at"]),
+    }
     role = admin_permission(identity["user_id"], identity["email"], identity["neon_role"])
     if not role:
         return None
@@ -425,11 +402,11 @@ def delete_session(sid: str) -> None:
     if not sid:
         return
     with db.get_db() as conn:
-        conn.execute("DELETE FROM admin_sessions WHERE id = ?", (_hash(sid),))
+        conn.execute("DELETE FROM admin_sessions WHERE id = %s", (_hash(sid),))
 
 
 # ---------------------------------------------------------------------------
-# Audit trail
+# Audit trail and admin allowlist
 # ---------------------------------------------------------------------------
 
 def audit(action: str, detail: str = "", actor: dict = None, ip: str = "") -> None:
@@ -437,25 +414,23 @@ def audit(action: str, detail: str = "", actor: dict = None, ip: str = "") -> No
     try:
         with db.get_db() as conn:
             conn.execute(
-                "INSERT INTO admin_audit (at, actor_user_id, actor_email, action, detail, ip) VALUES (?, ?, ?, ?, ?, ?)",
-                (int(time.time()), actor.get("user_id", ""), actor.get("email", ""), action[:60], detail[:400], ip[:64]),
+                "INSERT INTO admin_audit (at, actor_user_id, actor_email, action, detail, ip) "
+                "VALUES (%s, %s, %s, %s, %s, %s)",
+                (int(time.time()), actor.get("user_id", ""), actor.get("email", ""),
+                 action[:60], detail[:400], ip[:64]),
             )
     except Exception:
         pass
 
 
-def recent_audit(limit: int = 40) -> list:
+def recent_audit(limit: int = 50) -> list:
     with db.get_db() as conn:
         rows = conn.execute(
-            "SELECT at, actor_email, action, detail, ip FROM admin_audit ORDER BY id DESC LIMIT ?",
+            "SELECT at, actor_email, action, detail, ip FROM admin_audit ORDER BY id DESC LIMIT %s",
             (int(limit),),
         ).fetchall()
     return [dict(r) for r in rows]
 
-
-# ---------------------------------------------------------------------------
-# Admin allowlist management
-# ---------------------------------------------------------------------------
 
 def list_admins() -> list:
     with db.get_db() as conn:
@@ -480,10 +455,9 @@ def neon_users(query: str = "", limit: int = 25) -> list:
     """
     params = []
     if term:
-        sql += " WHERE lower(u.email) LIKE lower(?) OR lower(u.name) LIKE lower(?)"
-        like = f"%{term}%"
-        params = [like, like]
-    sql += ' ORDER BY u."createdAt" DESC LIMIT ?'
+        sql += " WHERE lower(u.email) LIKE lower(%s) OR lower(u.name) LIKE lower(%s)"
+        params = [f"%{term}%", f"%{term}%"]
+    sql += ' ORDER BY u."createdAt" DESC LIMIT %s'
     params.append(int(limit))
     with db.get_db() as conn:
         rows = conn.execute(sql, tuple(params)).fetchall()
@@ -495,18 +469,19 @@ def grant_admin(email: str, role: str = "admin", actor: dict = None, ip: str = "
     role = (role or "admin").strip().lower()
     if "@" not in email or len(email) > 254:
         raise AuthError(400, "invalid_email", "Enter the email address of an existing Neon Auth account")
-    if role not in ("owner", "admin"):
+    if role not in ADMIN_ROLES:
         raise AuthError(400, "invalid_role", "Role must be owner or admin")
     with db.get_db() as conn:
-        user = conn.execute('SELECT id, email FROM neon_auth."user" WHERE lower(email) = ?', (email,)).fetchone()
+        user = conn.execute('SELECT id, email FROM neon_auth."user" WHERE lower(email) = %s', (email,)).fetchone()
         if not user:
             raise AuthError(404, "unknown_account", "No Neon Auth account uses that email. Sign up first, then grant access.")
-        existing = conn.execute("SELECT user_id, role FROM admin_users WHERE user_id = ?", (str(user["id"]),)).fetchone()
+        existing = conn.execute("SELECT user_id FROM admin_users WHERE user_id = %s", (str(user["id"]),)).fetchone()
         if existing:
-            conn.execute("UPDATE admin_users SET role = ? WHERE user_id = ?", (role, str(user["id"])))
+            conn.execute("UPDATE admin_users SET role = %s WHERE user_id = %s", (role, str(user["id"])))
         else:
             conn.execute(
-                "INSERT INTO admin_users (user_id, email, role, granted_by, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO admin_users (user_id, email, role, granted_by, created_at, last_seen_at) "
+                "VALUES (%s, %s, %s, %s, %s, %s)",
                 (str(user["id"]), user["email"], role, (actor or {}).get("email", ""), int(time.time()), 0),
             )
     audit("admin.grant", f"{email} -> {role}", actor, ip)
@@ -520,10 +495,10 @@ def revoke_admin(user_id: str, actor: dict = None, ip: str = "") -> bool:
     if actor and actor.get("user_id") == user_id:
         raise AuthError(400, "self_revoke", "You cannot revoke your own admin access")
     with db.get_db() as conn:
-        row = conn.execute("SELECT email FROM admin_users WHERE user_id = ?", (user_id,)).fetchone()
-        conn.execute("DELETE FROM admin_sessions WHERE user_id = ?", (user_id,))
-        conn.execute("DELETE FROM admin_users WHERE user_id = ?", (user_id,))
-        neon = conn.execute('SELECT role FROM neon_auth."user" WHERE id = ?', (user_id,)).fetchone()
+        row = conn.execute("SELECT email FROM admin_users WHERE user_id = %s", (user_id,)).fetchone()
+        conn.execute("DELETE FROM admin_sessions WHERE user_id = %s", (user_id,))
+        conn.execute("DELETE FROM admin_users WHERE user_id = %s", (user_id,))
+        neon = conn.execute('SELECT role FROM neon_auth."user" WHERE id = %s', (user_id,)).fetchone()
     if not row and not (neon and (neon["role"] or "") in ADMIN_ROLES):
         return False
     audit("admin.revoke", (row["email"] if row else user_id), actor, ip)

@@ -1,4315 +1,2016 @@
-/**
- * ZEMYIPTV IPTV Studio — Frontend Application Logic (v3)
- * - Safe event delegation (zero inline quote-escaping bugs)
- * - Global try/catch error handling on all buttons
- * - Bulk Find Source by Channel Name List (up to 100 channels) on BOTH Main Panel & Non-Working Channels Center
- */
-
-const state = {
-  playlists: [],
-  currentPlaylistId: null,
-  currentPlaylist: null,
-  channels: [],
-  selectedCategory: 'ALL',
-  searchQuery: '',
-  statusFilter: 'all',
-  viewMode: 'grid',
-  selectedChannelIds: new Set(),
-  importPreviewChannels: [],
-  xtreamChannels: [],
-  implantPreviewChannels: [],
-  bulkSourceMainResults: [],
-  bulkSourceBrokenResults: [],
-  networkInfo: null,
-  schedulerData: null,
-  hlsInstance: null,
-};
-
-function makeFallbackLogo(name = 'TV') {
-  const clean = (name || 'TV').replace(/\[.*?\]|\(.*?\)/g, '').trim();
-  const words = clean.split(/[\s\-_|]+/).filter(Boolean);
-  let initials = words.length >= 2
-    ? (words[0][0] + words[1][0]).toUpperCase()
-    : (words[0] || 'TV').slice(0, 3).toUpperCase();
-  initials = initials.replace(/[^A-Z0-9]/g, '') || 'TV';
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120" viewBox="0 0 120 120">
-    <defs><linearGradient id="g" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#3b82f6"/><stop offset="100%" stop-color="#1d4ed8"/>
-    </linearGradient></defs>
-    <rect width="120" height="120" rx="26" fill="#0b1120"/>
-    <rect x="4" y="4" width="112" height="112" rx="22" fill="url(#g)" fill-opacity="0.2" stroke="url(#g)" stroke-width="2.5"/>
-    <text x="50%" y="54%" dominant-baseline="middle" text-anchor="middle" fill="#e2e8f0" font-family="Inter,sans-serif" font-weight="800" font-size="36">${initials}</text>
-  </svg>`;
-  return 'data:image/svg+xml;utf8,' + encodeURIComponent(svg);
-}
-
-function showToast(msg) {
-  const container = document.getElementById('toastContainer');
-  if (!container) return;
-  const el = document.createElement('div');
-  el.className = 'toast';
-  el.textContent = msg;
-  container.appendChild(el);
-  setTimeout(() => el.remove(), 3800);
-}
-
-async function api(path, options = {}) {
-  const res = await fetch(path, {
-    headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'zemy-admin' },
-    ...options,
-  });
-  if (res.status === 401) {
-    window.location.href = '/admin';
-    throw new Error('Signed out');
-  }
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data.error || `Request failed (${res.status})`);
-  }
-  return data;
-}
-
-function escapeHtml(str) {
-  return String(str ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
-function formatTimeAgo(unixSec) {
-  if (!unixSec) return 'Never';
-  const diff = Math.max(0, Math.floor(Date.now() / 1000) - unixSec);
-  if (diff < 60) return `${diff}s ago`;
-  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
-  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
-  return new Date(unixSec * 1000).toLocaleString();
-}
-
-function formatTimeUntil(unixSec) {
-  if (!unixSec) return '—';
-  const diff = Math.max(0, unixSec - Math.floor(Date.now() / 1000));
-  if (diff < 60) return `in ${diff}s`;
-  if (diff < 3600) return `in ${Math.floor(diff / 60)}m`;
-  return `in ${(diff / 3600).toFixed(1)}h`;
-}
-
-// ---------------------------------------------------------------------------
-// Initialization, Network Info & Scheduler Polling
-// ---------------------------------------------------------------------------
-
-async function loadNetworkInfo() {
-  try {
-    state.networkInfo = await api('/api/network-info');
-    updateUrlBoxes();
-  } catch (_) {}
-}
-
-function updateUrlBoxes() {
-  const pid = state.currentPlaylistId || 'starter-global-hd';
-  const net = state.networkInfo;
-  if (!net) return;
-
-  const shareKey = ((state.playlists || []).find(p => p.id === pid) || {}).share_key || '';
-  const keyQuery = shareKey ? `?key=${shareKey}` : '';
-  const lanM3u = `${net.lan_url}/m3u/${pid}.m3u${keyQuery}`;
-  const pubM3u = net.public_url ? `${net.public_url}/m3u/${pid}.m3u${keyQuery}` : '';
-
-  document.getElementById('lanPlaylistUrl').value = lanM3u;
-  document.getElementById('modalLanPlaylistUrl').value = lanM3u;
-
-  if (pubM3u) {
-    document.getElementById('livePlaylistUrl').value = pubM3u;
-    document.getElementById('modalPublicPlaylistUrl').value = pubM3u;
-    document.getElementById('liveUrlModeTitle').textContent = '🌍 Public Internet M3U URL';
-    document.getElementById('publicUrlHint').textContent = 'Accessible worldwide via HTTPS + on Home Wi-Fi';
-    document.getElementById('modalTunnelStatusBadge').textContent = `Online (${net.tunnel_provider})`;
-    document.getElementById('modalTunnelStatusBadge').className = 'badge badge-emerald';
-  } else {
-    document.getElementById('livePlaylistUrl').value = lanM3u;
-    document.getElementById('modalPublicPlaylistUrl').value =
-      net.tunnel_status === 'starting'
-        ? 'Connecting public HTTPS tunnel...'
-        : 'Tunnel stopped — Click Reconnect below or use LAN URL';
-    document.getElementById('liveUrlModeTitle').textContent = '🏠 Home Wi-Fi / LAN M3U URL';
-    document.getElementById('modalTunnelStatusBadge').textContent = net.tunnel_status;
-    document.getElementById('modalTunnelStatusBadge').className = 'badge badge-amber';
-  }
-
-  if (net.custom_base_url) {
-    document.getElementById('customBaseUrlInput').value = net.custom_base_url;
-  }
-}
-
-async function loadSchedulerStatus() {
-  try {
-    const data = await api('/api/scheduler/status');
-    state.schedulerData = data;
-    const sched = data.scheduler || {};
-    const broken = data.broken_channels || [];
-
-    const sidebarBadge = document.getElementById('sidebarBrokenBadge');
-    sidebarBadge.textContent = `${broken.length} Non-Working`;
-    sidebarBadge.classList.toggle('all-good', broken.length === 0);
-
-    const cpd = sched.checks_per_day || 12;
-    const freqDesc = cpd === 12 ? '2-Hour Fallback Guard' : `Auto-check ${cpd}x/day`;
-    const failovers = sched.total_failovers || 0;
-    document.getElementById('sidebarSchedulerSub').textContent =
-      `${freqDesc} · ${failovers} Failover(s)`;
-  } catch (_) {}
-}
-
-async function loadPlaylists(selectId = null) {
-  try {
-    const data = await api('/api/playlists');
-    state.playlists = data.playlists || [];
-
-    if (selectId) {
-      state.currentPlaylistId = selectId;
-    } else if (!state.currentPlaylistId && state.playlists.length > 0) {
-      state.currentPlaylistId = state.playlists[0].id;
-    } else if (
-      state.currentPlaylistId &&
-      !state.playlists.some((p) => p.id === state.currentPlaylistId)
-    ) {
-      state.currentPlaylistId = state.playlists[0]?.id || null;
-    }
-
-    renderPlaylistsSidebar();
-    if (state.currentPlaylistId) {
-      await loadCurrentPlaylistDetails();
-    }
-    await loadNetworkInfo();
-    await loadSchedulerStatus();
-  } catch (err) {
-    showToast(`❌ ${err.message}`);
-  }
-}
-
-async function loadCurrentPlaylistDetails() {
-  if (!state.currentPlaylistId) return;
-  try {
-    const data = await api(`/api/playlists/${state.currentPlaylistId}`);
-    state.currentPlaylist = data.playlist;
-    state.channels = data.channels || [];
-
-    const validIds = new Set(state.channels.map((c) => c.id));
-    for (const id of Array.from(state.selectedChannelIds)) {
-      if (!validIds.has(id)) state.selectedChannelIds.delete(id);
-    }
-
-    renderHeroAndStats();
-    renderCategoriesSidebar();
-    renderChannels();
-    updateBulkBar();
-    updateUrlBoxes();
-  } catch (err) {
-    showToast(`❌ ${err.message}`);
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Rendering
-// ---------------------------------------------------------------------------
-
-function renderPlaylistsSidebar() {
-  const list = document.getElementById('playlistList');
-  list.innerHTML = state.playlists
-    .map((pl) => {
-      const active = pl.id === state.currentPlaylistId ? 'active' : '';
-      return `
-        <div class="nav-item ${active}" data-playlist-id="${escapeHtml(pl.id)}">
-          <div class="nav-item-title">
-            <span>📺</span>
-            <span>${escapeHtml(pl.name)}</span>
-          </div>
-          <span class="nav-count">${pl.channel_count || 0}</span>
-        </div>
-      `;
-    })
-    .join('');
-
-  list.querySelectorAll('.nav-item').forEach((el) => {
-    el.addEventListener('click', () => {
-      const pid = el.getAttribute('data-playlist-id');
-      if (pid !== state.currentPlaylistId) {
-        state.currentPlaylistId = pid;
-        state.selectedCategory = 'ALL';
-        state.selectedChannelIds.clear();
-        renderPlaylistsSidebar();
-        loadCurrentPlaylistDetails();
-      }
-    });
-  });
-}
-
-function getCategoryCounts() {
-  const map = new Map();
-  for (const ch of state.channels) {
-    const cat = ch.category || 'Uncategorized';
-    map.set(cat, (map.get(cat) || 0) + 1);
-  }
-  return Array.from(map.entries()).sort((a, b) => a[0].localeCompare(b[0]));
-}
-
-function renderCategoriesSidebar() {
-  const catEntries = getCategoryCounts();
-  const list = document.getElementById('categoryList');
-  const brokenCount = state.channels.filter((c) => c.status === 'offline' || c.status === 'warning').length;
-
-  let html = `
-    <div class="nav-item ${state.selectedCategory === 'ALL' && state.statusFilter === 'all' ? 'active' : ''}" data-cat="ALL">
-      <div class="nav-item-title"><span>🌐</span><span>All Channels</span></div>
-      <span class="nav-count">${state.channels.length}</span>
-    </div>
-    <div class="nav-item ${state.statusFilter === 'offline' ? 'active' : ''}" data-cat="BROKEN_FILTER">
-      <div class="nav-item-title"><span style="color:#fca5a5;">🚨</span><span>Non-Working Channels</span></div>
-      <span class="nav-count" style="color:#fca5a5;">${brokenCount}</span>
-    </div>
-  `;
-
-  for (const [cat, count] of catEntries) {
-    const active = state.selectedCategory === cat && state.statusFilter !== 'offline' ? 'active' : '';
-    html += `
-      <div class="nav-item ${active}" data-cat="${escapeHtml(cat)}">
-        <div class="nav-item-title"><span>📁</span><span>${escapeHtml(cat)}</span></div>
-        <span class="nav-count">${count}</span>
-      </div>
-    `;
-  }
-
-  list.innerHTML = html;
-
-  const datalist = document.getElementById('categoryDatalist');
-  datalist.innerHTML = catEntries
-    .map(([cat]) => `<option value="${escapeHtml(cat)}"></option>`)
-    .join('');
-
-  list.querySelectorAll('.nav-item').forEach((el) => {
-    el.addEventListener('click', () => {
-      const cat = el.getAttribute('data-cat');
-      if (cat === 'BROKEN_FILTER') {
-        state.selectedCategory = 'ALL';
-        state.statusFilter = 'offline';
-        document.getElementById('statusFilter').value = 'offline';
-      } else {
-        state.selectedCategory = cat;
-        if (state.statusFilter === 'offline') {
-          state.statusFilter = 'all';
-          document.getElementById('statusFilter').value = 'all';
-        }
-      }
-      renderCategoriesSidebar();
-      renderChannels();
-    });
-  });
-}
-
-function renderHeroAndStats() {
-  const pl = state.currentPlaylist;
-  if (!pl) return;
-
-  document.getElementById('currentPlaylistName').textContent = pl.name;
-  document.getElementById('currentPlaylistDesc').textContent =
-    pl.description || 'Custom IPTV M3U/M3U8 playlist';
-
-  const total = state.channels.length;
-  const catCount = getCategoryCounts().length;
-  const withLogo = state.channels.filter((c) => c.logo && c.logo.trim() !== '').length;
-  const onlineCount = state.channels.filter((c) => c.status === 'online').length;
-  const brokenCount = state.channels.filter((c) => c.status === 'offline' || c.status === 'warning').length;
-  const logoPct = total > 0 ? Math.round((withLogo / total) * 100) : 0;
-
-  document.getElementById('statChannels').textContent = `${total} Channels`;
-  document.getElementById('statCategories').textContent = `${catCount} Categories`;
-  document.getElementById('statLogos').textContent = `${logoPct}% Logos (${withLogo}/${total})`;
-  document.getElementById('statOnline').textContent = `${onlineCount} Online`;
-  document.getElementById('statBrokenBadge').textContent = `🚨 ${brokenCount} Non-Working`;
-  document.getElementById('toolbarBrokenCount').textContent = String(brokenCount);
-}
-
-function getFilteredChannels() {
-  return state.channels.filter((ch) => {
-    if (state.selectedCategory !== 'ALL' && (ch.category || 'Uncategorized') !== state.selectedCategory) {
-      return false;
-    }
-    if (state.statusFilter === 'missing_logo' && ch.logo) return false;
-    if (state.statusFilter === 'has_logo' && !ch.logo) return false;
-    if (state.statusFilter === 'online' && ch.status !== 'online') return false;
-    if (state.statusFilter === 'offline' && ch.status !== 'offline' && ch.status !== 'warning') return false;
-
-    if (state.searchQuery) {
-      const q = state.searchQuery.toLowerCase();
-      const hay = `${ch.name} ${ch.category} ${ch.tvg_id} ${ch.url}`.toLowerCase();
-      if (!hay.includes(q)) return false;
-    }
-    return true;
-  });
-}
-
-function renderStatusBadge(ch) {
-  if (ch.status === 'online') {
-    return `<span class="status-dot status-online">● Online ${ch.latency_ms ? ch.latency_ms + 'ms' : ''}</span>`;
-  }
-  if (ch.status === 'offline') {
-    return `<span class="status-dot status-offline" title="${escapeHtml(ch.last_error || 'Stream unreachable')}">● Offline ${ch.last_error ? '(' + escapeHtml(ch.last_error) + ')' : ''}</span>`;
-  }
-  if (ch.status === 'warning') {
-    return `<span class="status-dot status-warning" title="${escapeHtml(ch.last_error || '')}">● Warning ${escapeHtml(ch.last_error || '')}</span>`;
-  }
-  return '';
-}
-
-function renderChannels() {
-  const container = document.getElementById('channelsContainer');
-  const filtered = getFilteredChannels();
-
-  if (filtered.length === 0) {
-    container.className = 'channels-grid';
-    container.innerHTML = `
-      <div class="empty-state">
-        <h3>No channels match this view</h3>
-        <p>Add a channel, find sources for up to 100 channel names, import from Xtream Codes, or implant a batch of <code>.m3u8</code> links.</p>
-        <div style="display:flex; gap:10px; justify-content:center; flex-wrap:wrap;">
-          <button class="btn btn-source-finder" onclick="openBulkSourceFinderModal()">🔎 Find Source (1–100 Names)</button>
-          <button class="btn btn-xtream" onclick="openModal('xtreamModal')">🔐 Xtream Codes Import</button>
-          <button class="btn btn-implant" onclick="openModal('bulkImplantModal')">⚡ Bulk .m3u8 Implant</button>
-        </div>
-      </div>
-    `;
-    return;
-  }
-
-  if (state.viewMode === 'table') {
-    container.className = '';
-    container.innerHTML = `
-      <table class="channels-table">
-        <thead>
-          <tr>
-            <th width="36"><input type="checkbox" id="tableSelectAll" /></th>
-            <th width="52">Logo</th>
-            <th width="65">#</th>
-            <th>Channel Name</th>
-            <th>Category</th>
-            <th>Stream (.m3u8)</th>
-            <th>Status</th>
-            <th width="270">Actions</th>
-          </tr>
-        </thead>
-        <tbody>
-          ${filtered
-            .map((ch) => {
-              const checked = state.selectedChannelIds.has(ch.id) ? 'checked' : '';
-              const fallback = makeFallbackLogo(ch.name);
-              const logoSrc = ch.logo || fallback;
-              return `
-                <tr data-id="${escapeHtml(ch.id)}">
-                  <td><input type="checkbox" class="row-check card-check" data-id="${escapeHtml(ch.id)}" ${checked} /></td>
-                  <td>
-                    <img class="table-logo ch-img-el" src="${escapeHtml(logoSrc)}" data-fallback="${escapeHtml(fallback)}" data-edit-logo-id="${escapeHtml(ch.id)}" style="cursor:pointer;" />
-                  </td>
-                  <td><span class="ch-chno">${escapeHtml(ch.chno || '-')}</span></td>
-                  <td><strong>${escapeHtml(ch.name)}</strong></td>
-                  <td><span class="ch-cat-pill">${escapeHtml(ch.category || 'Uncategorized')}</span></td>
-                  <td><div class="ch-url-preview" style="max-width:210px;">${escapeHtml(ch.url)}</div></td>
-                  <td>
-                    ${renderStatusBadge(ch) || '<small style="color:#64748b;">Unchecked</small>'}
-                    ${ch.backup_count > 0 ? `<span class="badge badge-indigo" style="font-size:0.7rem; margin-left:4px;" title="${ch.backup_count} backup stream sources">🛡️ ${ch.backup_count}</span>` : ''}
-                  </td>
-                  <td>
-                    <div class="card-btn-group">
-                      <button class="card-btn play-btn" data-act="play" data-id="${escapeHtml(ch.id)}">▶ Play</button>
-                      <button class="card-btn" data-act="source" data-id="${escapeHtml(ch.id)}" title="Auto-find stream source by name">🔎 Source</button>
-                      <button class="card-btn" data-act="edit" data-id="${escapeHtml(ch.id)}">✏️ Edit</button>
-                      <button class="card-btn del-btn" data-act="delete" data-id="${escapeHtml(ch.id)}">🗑️</button>
-                    </div>
-                  </td>
-                </tr>
-              `;
-            })
-            .join('')}
-        </tbody>
-      </table>
-    `;
-
-    const tblAll = document.getElementById('tableSelectAll');
-    if (tblAll) {
-      tblAll.checked = filtered.every((c) => state.selectedChannelIds.has(c.id));
-      tblAll.addEventListener('change', (e) => toggleSelectAllFiltered(e.target.checked));
-    }
-  } else {
-    container.className = 'channels-grid';
-    container.innerHTML = filtered
-      .map((ch) => {
-        const isSelected = state.selectedChannelIds.has(ch.id);
-        const fallback = makeFallbackLogo(ch.name);
-        const logoSrc = ch.logo || fallback;
-        return `
-          <div class="channel-card ${isSelected ? 'selected' : ''}" data-id="${escapeHtml(ch.id)}">
-            <div class="card-top">
-              <input type="checkbox" class="row-check card-check" data-id="${escapeHtml(ch.id)}" ${isSelected ? 'checked' : ''} />
-              <div class="ch-logo-wrap" data-edit-logo-id="${escapeHtml(ch.id)}" title="Click to change or Auto-Find Logo">
-                <img class="ch-img-el" src="${escapeHtml(logoSrc)}" alt="${escapeHtml(ch.name)}" data-fallback="${escapeHtml(fallback)}" />
-                <div class="ch-logo-overlay">✨ Change<br/>Logo</div>
-              </div>
-              <div class="ch-main-info">
-                <div class="ch-title-row">
-                  ${ch.chno ? `<span class="ch-chno">#${escapeHtml(ch.chno)}</span>` : ''}
-                  <div class="ch-name" title="${escapeHtml(ch.name)}">${escapeHtml(ch.name)}</div>
-                </div>
-                <div class="ch-meta-row">
-                  <span class="ch-cat-pill">📁 ${escapeHtml(ch.category || 'Uncategorized')}</span>
-                  ${renderStatusBadge(ch)}
-                  ${ch.backup_count > 0 ? `<span class="badge badge-indigo" style="font-size:0.7rem;" title="${ch.backup_count} backup stream sources">🛡️ ${ch.backup_count} Backups</span>` : ''}
-                </div>
-              </div>
-            </div>
-
-            <div class="ch-url-preview" title="${escapeHtml(ch.url)}">${escapeHtml(ch.url)}</div>
-
-            <div class="card-actions">
-              <div class="card-btn-group">
-                <button class="card-btn play-btn" data-act="play" data-id="${escapeHtml(ch.id)}" title="Watch live .m3u8 stream">▶ Play</button>
-                <button class="card-btn" data-act="source" data-id="${escapeHtml(ch.id)}" title="Auto-find working .m3u8 source by name">🔎 Source</button>
-                <button class="card-btn" data-act="edit" data-id="${escapeHtml(ch.id)}" title="Rename channel, change logo, edit URL">✏️ Edit</button>
-                <button class="card-btn" data-act="autologo" data-id="${escapeHtml(ch.id)}" title="Instant Auto-Find Logo">✨ Logo</button>
-              </div>
-              <div class="card-btn-group">
-                <button class="card-btn" data-act="uncat" data-id="${escapeHtml(ch.id)}" title="Remove from Category">🏷️</button>
-                <button class="card-btn del-btn" data-act="delete" data-id="${escapeHtml(ch.id)}" title="Remove channel from playlist">🗑️</button>
-              </div>
-            </div>
-          </div>
-        `;
-      })
-      .join('');
-  }
-
-  // Bind image fallback without inline JS quotes
-  container.querySelectorAll('.ch-img-el').forEach((img) => {
-    img.addEventListener('error', function () {
-      const fb = this.getAttribute('data-fallback');
-      if (fb && this.src !== fb) this.src = fb;
-    });
-  });
-
-  container.querySelectorAll('[data-edit-logo-id]').forEach((el) => {
-    el.addEventListener('click', () => {
-      openEditChannelModal(el.getAttribute('data-edit-logo-id'), true);
-    });
-  });
-
-  container.querySelectorAll('[data-act]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const act = btn.getAttribute('data-act');
-      const id = btn.getAttribute('data-id');
-      if (act === 'play') playChannel(id);
-      else if (act === 'source') openSourceFinderForChannel(id);
-      else if (act === 'edit') openEditChannelModal(id, false);
-      else if (act === 'autologo') quickAutoLogo(id);
-      else if (act === 'uncat') removeChannelFromCategory(id);
-      else if (act === 'delete') deleteSingleChannel(id);
-    });
-  });
-
-  container.querySelectorAll('.row-check').forEach((chk) => {
-    chk.addEventListener('change', (e) => {
-      const id = e.target.getAttribute('data-id');
-      if (e.target.checked) state.selectedChannelIds.add(id);
-      else state.selectedChannelIds.delete(id);
-      renderChannels();
-      updateBulkBar();
-    });
-  });
-}
-
-function toggleSelectAllFiltered(checked) {
-  const filtered = getFilteredChannels();
-  for (const ch of filtered) {
-    if (checked) state.selectedChannelIds.add(ch.id);
-    else state.selectedChannelIds.delete(ch.id);
-  }
-  renderChannels();
-  updateBulkBar();
-}
-
-function updateBulkBar() {
-  const bar = document.getElementById('bulkActionBar');
-  const count = state.selectedChannelIds.size;
-  if (count > 0) {
-    bar.classList.remove('hidden');
-    document.getElementById('bulkSelectedCount').textContent = `${count} channel${count > 1 ? 's' : ''} selected`;
-    const filtered = getFilteredChannels();
-    document.getElementById('selectAllCheckbox').checked =
-      filtered.length > 0 && filtered.every((c) => state.selectedChannelIds.has(c.id));
-  } else {
-    bar.classList.add('hidden');
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Modal Helpers
-// ---------------------------------------------------------------------------
-
-function openModal(id) {
-  document.getElementById(id).classList.remove('hidden');
-}
-
-function closeModal(id) {
-  document.getElementById(id).classList.add('hidden');
-}
-
-document.querySelectorAll('[data-close]').forEach((btn) => {
-  btn.addEventListener('click', () => closeModal(btn.getAttribute('data-close')));
-});
-
-// ---------------------------------------------------------------------------
-// 1. Auto-Find Channel Stream Source by Name (Bulk ≤100 Names & Single Deep Search)
-// ---------------------------------------------------------------------------
-
-function switchSourceModalTab(mode) {
-  const isBulk = mode === 'bulk';
-  const isSingle = mode === 'single';
-  const isGithub = mode === 'github';
-  const isProv = mode === 'providers';
-
-  document.getElementById('tabBtnBulkSource').classList.toggle('active', isBulk);
-  document.getElementById('tabBtnSingleSource').classList.toggle('active', isSingle);
-  const tabBtnGh = document.getElementById('tabBtnGithubSource');
-  if (tabBtnGh) tabBtnGh.classList.toggle('active', isGithub);
-  const tabBtnProv = document.getElementById('tabBtnProviders');
-  if (tabBtnProv) tabBtnProv.classList.toggle('active', isProv);
-
-  document.getElementById('sourceTabBulk').classList.toggle('hidden', !isBulk);
-  document.getElementById('sourceTabSingle').classList.toggle('hidden', !isSingle);
-  const srcTabGh = document.getElementById('sourceTabGithub');
-  if (srcTabGh) srcTabGh.classList.toggle('hidden', !isGithub);
-  const srcTabProv = document.getElementById('sourceTabProviders');
-  if (srcTabProv) srcTabProv.classList.toggle('hidden', !isProv);
-
-  if (isProv) {
-    loadSourceProviders();
-  }
-}
-
-async function loadSourceProviders() {
-  const wrap = document.getElementById('providersListWrap');
-  if (!wrap) return;
-
-  try {
-    const data = await api('/api/sources/providers');
-    const providers = data.providers || [];
-    const totalStreams = data.total_streams || 0;
-
-    const countBadge = document.getElementById('tabProvidersStreamCount');
-    if (countBadge) {
-      countBadge.textContent = totalStreams > 0 ? `${totalStreams.toLocaleString()}` : '25,000+';
-    }
-
-    if (providers.length === 0) {
-      wrap.innerHTML = `<div class="empty-state" style="padding:24px;"><p>No stream providers configured yet.</p></div>`;
-      return;
-    }
-
-    wrap.innerHTML = `
-      <table class="channels-table">
-        <thead>
-          <tr>
-            <th>Provider / Platform</th>
-            <th>Type</th>
-            <th>M3U Feed URL</th>
-            <th>Indexed Streams</th>
-            <th>Last Synced</th>
-            <th width="120">Status</th>
-            <th width="80">Action</th>
-          </tr>
-        </thead>
-        <tbody>
-          ${providers
-            .map((p) => {
-              const badgeClass = p.is_system ? 'badge badge-indigo' : 'badge badge-emerald';
-              const typeLabel =
-                p.provider_type === 'fast_platform'
-                  ? 'FAST Network'
-                  : p.provider_type === 'public_broadcasts'
-                  ? 'Public Broadcast'
-                  : p.provider_type === 'global_directory'
-                  ? 'Global Directory'
-                  : 'Custom M3U';
-
-              return `
-                <tr>
-                  <td>
-                    <div style="display:flex;align-items:center;gap:8px;">
-                      <span class="${badgeClass}" style="font-weight:700;">${escapeHtml(p.badge || '📺')}</span>
-                      <strong>${escapeHtml(p.name)}</strong>
-                    </div>
-                  </td>
-                  <td><span class="ch-cat-pill">${typeLabel}</span></td>
-                  <td><div class="ch-url-preview ch-url-wrap" style="max-width:240px;" title="${escapeHtml(p.url)}">${escapeHtml(p.url)}</div></td>
-                  <td><strong style="color:#38bdf8;">${(p.channel_count || 0).toLocaleString()} streams</strong></td>
-                  <td><small style="color:#94a3b8;">${p.last_synced_at ? formatTimeAgo(p.last_synced_at) : 'Not synced yet'}</small></td>
-                  <td>
-                    <label class="switch-label" style="display:inline-flex;align-items:center;cursor:pointer;gap:6px;">
-                      <input type="checkbox" class="prov-toggle-checkbox" data-prov-id="${escapeHtml(p.id)}" ${p.enabled ? 'checked' : ''} />
-                      <span class="status-dot ${p.enabled ? 'status-online' : 'status-offline'}">${p.enabled ? 'Enabled' : 'Disabled'}</span>
-                    </label>
-                  </td>
-                  <td>
-                    ${
-                      p.is_system
-                        ? `<small style="color:#64748b;">System</small>`
-                        : `<button class="card-btn del-btn" data-del-prov-id="${escapeHtml(p.id)}" title="Delete custom provider">🗑️</button>`
-                    }
-                  </td>
-                </tr>
-              `;
-            })
-            .join('')}
-        </tbody>
-      </table>
-    `;
-
-    wrap.querySelectorAll('.prov-toggle-checkbox').forEach((chk) => {
-      chk.addEventListener('change', async (e) => {
-        const provId = chk.getAttribute('data-prov-id');
-        const enabled = e.target.checked;
-        try {
-          await api('/api/sources/providers/toggle', {
-            method: 'POST',
-            body: JSON.stringify({ id: provId, enabled }),
-          });
-          showToast(`Provider ${enabled ? 'enabled' : 'disabled'}!`);
-          await loadSourceProviders();
-        } catch (err) {
-          showToast(`❌ ${err.message}`);
-          e.target.checked = !enabled;
-        }
-      });
-    });
-
-    wrap.querySelectorAll('[data-del-prov-id]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const provId = btn.getAttribute('data-del-prov-id');
-        if (!confirm('Remove this custom stream provider?')) return;
-        try {
-          await api('/api/sources/providers/delete', {
-            method: 'POST',
-            body: JSON.stringify({ id: provId }),
-          });
-          showToast('🗑️ Provider removed');
-          await loadSourceProviders();
-        } catch (err) {
-          showToast(`❌ ${err.message}`);
-        }
-      });
-    });
-  } catch (err) {
-    wrap.innerHTML = `<div style="padding:20px;color:#fca5a5;">❌ ${escapeHtml(err.message)}</div>`;
-  }
-}
-
-function openBulkSourceFinderModal() {
-  switchSourceModalTab('bulk');
-  updateBulkSourceLineCounter('bulkSourceNamesInput', 'bulkSourceLineCount');
-  openModal('sourceFinderModal');
-}
-
-function openSingleSourceFinderModal(query = '', replaceChannelId = '', replaceChannelName = '') {
-  switchSourceModalTab('single');
-  document.getElementById('sourceFinderReplaceChannelId').value = replaceChannelId || '';
-  const banner = document.getElementById('sourceFinderReplaceBanner');
-  if (replaceChannelId) {
-    banner.classList.remove('hidden');
-    document.getElementById('sourceFinderReplaceName').textContent = replaceChannelName;
-  } else {
-    banner.classList.add('hidden');
-  }
-  document.getElementById('sourceFinderQuery').value = query || '';
-  openModal('sourceFinderModal');
-  if (query) {
-    runDedicatedSourceSearch();
-  }
-}
-
-function openSourceFinderForChannel(channelId) {
-  const ch = state.channels.find((c) => c.id === channelId);
-  if (!ch) return;
-  openSingleSourceFinderModal(ch.name, ch.id, ch.name);
-}
-
-function updateBulkSourceLineCounter(textareaId, badgeId) {
-  const raw = document.getElementById(textareaId).value;
-  const lines = raw
-    .split(/\r?\n/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-  const badge = document.getElementById(badgeId);
-  badge.textContent = `${Math.min(lines.length, 100)} / 100 channels`;
-  if (lines.length > 100) {
-    badge.textContent = `100 / 100 (first 100 used)`;
-  }
-}
-
-function renderSourceMatchBadges(opt) {
-  if (!opt) return '';
-  let html = '';
-  if (opt.country_badge) {
-    html += `<span class="ch-cat-pill" style="background:rgba(59,130,246,0.18); color:#93c5fd; border:1px solid rgba(59,130,246,0.3); font-weight:600;">${escapeHtml(opt.country_badge)}</span>`;
-  }
-  if (opt.match_confidence) {
-    const isHigh = opt.match_confidence >= 80;
-    const bg = isHigh ? 'rgba(16,185,129,0.18)' : 'rgba(234,179,8,0.18)';
-    const fg = isHigh ? '#6ee7b7' : '#fde047';
-    html += `<span class="ch-cat-pill" style="background:${bg}; color:${fg}; border:1px solid rgba(255,255,255,0.12); font-weight:700;">🎯 ${opt.match_confidence}% Match</span>`;
-  }
-  return html;
-}
-
-function renderBulkSourceResultsTable(results, containerId) {
-  const wrap = document.getElementById(containerId);
-  wrap.classList.remove('hidden');
-
-  if (!results || results.length === 0) {
-    wrap.innerHTML = `<div style="padding:16px;color:#94a3b8;">No channel names provided.</div>`;
-    return;
-  }
-
-  wrap.innerHTML = `
-    <table class="channels-table">
-      <thead>
-        <tr>
-          <th>Requested Name</th>
-          <th>Available Tested Stream Feeds</th>
-          <th>Stream URL (.m3u8)</th>
-          <th>Live Status & Latency</th>
-          <th width="110">Action</th>
-        </tr>
-      </thead>
-      <tbody>
-        ${results
-          .map((r, idx) => {
-            if (!r.found || !r.url) {
-              return `
-                <tr>
-                  <td><strong>${escapeHtml(r.requested_name)}</strong></td>
-                  <td><span class="badge badge-danger">No Working Match Found</span></td>
-                  <td><small style="color:#64748b;">—</small></td>
-                  <td><span class="status-dot status-offline">Not Found</span></td>
-                  <td>—</td>
-                </tr>
-              `;
-            }
-
-            const options = r.options && r.options.length > 0 ? r.options : [
-              {
-                name: r.name,
-                url: r.url,
-                quality: r.quality || 'HD',
-                source: r.source || 'Live CDN',
-                country: r.country || '',
-                country_badge: r.country_badge || '',
-                match_confidence: r.match_confidence || 0,
-                latency_ms: r.latency_ms || 0,
-                status: r.status || 'online',
-              }
-            ];
-
-            let optionsSelectorHtml = '';
-            if (options.length > 1) {
-              optionsSelectorHtml = `
-                <div style="display:flex; flex-direction:column; gap:4px;">
-                  <select class="bulk-opt-select" data-ch-idx="${idx}" title="Choose from ${options.length} tested working stream options">
-                    ${options.map((opt, oIdx) => {
-                      const cPrefix = opt.country_badge ? `[${opt.country_badge}] ` : '';
-                      const confText = opt.match_confidence ? ` • 🎯 ${opt.match_confidence}% Match` : '';
-                      return `
-                        <option value="${oIdx}" ${oIdx === (r.selected_option_index || 0) ? 'selected' : ''}>
-                          Option ${oIdx + 1}: ${cPrefix}[${escapeHtml(opt.quality || 'HD')}] ${opt.latency_ms ? opt.latency_ms + 'ms' : 'Online'} • ${escapeHtml(opt.source || 'Verified Feed')}${confText} ${oIdx === 0 ? '★ Best Match' : ''}
-                        </option>
-                      `;
-                    }).join('')}
-                  </select>
-                  <div id="bulkOptMeta_${containerId}_${idx}" style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
-                    ${renderSourceMatchBadges(options[r.selected_option_index || 0])}
-                  </div>
-                </div>
-              `;
-            } else {
-              const single = options[0];
-              optionsSelectorHtml = `
-                <div style="display:flex;align-items:center;gap:6px; flex-wrap:wrap;">
-                  <strong>${escapeHtml(single.name || r.name)}</strong>
-                  ${renderSourceMatchBadges(single)}
-                  <span class="ch-cat-pill">${escapeHtml(single.quality || 'HD')}</span>
-                  <span class="ch-cat-pill">${escapeHtml(single.source || 'Live Feed')}</span>
-                </div>
-              `;
-            }
-
-            const statusHtml =
-              r.status === 'online'
-                ? `<span class="status-dot status-online" id="statusPill_${containerId}_${idx}">● Online (${r.latency_ms}ms)</span>`
-                : r.status === 'warning'
-                ? `<span class="status-dot status-warning" id="statusPill_${containerId}_${idx}">● Slow (${r.latency_ms}ms)</span>`
-                : `<span class="status-dot status-offline" id="statusPill_${containerId}_${idx}">● Offline</span>`;
-
-            return `
-              <tr>
-                <td><strong>${escapeHtml(r.requested_name)}</strong></td>
-                <td>${optionsSelectorHtml}</td>
-                <td>
-                  <div class="ch-url-preview" id="urlPreview_${containerId}_${idx}" style="max-width:260px;" title="${escapeHtml(r.url)}">${escapeHtml(r.url)}</div>
-                </td>
-                <td>${statusHtml}</td>
-                <td>
-                  <button type="button" class="card-btn play-btn" data-bulk-play-idx="${idx}" title="Preview stream with CORS Proxy">▶ Test</button>
-                </td>
-              </tr>
-            `;
-          })
-          .join('')}
-      </tbody>
-    </table>
-  `;
-
-  // Attach change listeners to stream options selectors
-  wrap.querySelectorAll('.bulk-opt-select').forEach((sel) => {
-    sel.addEventListener('change', (e) => {
-      const chIdx = parseInt(sel.getAttribute('data-ch-idx'), 10);
-      const chosenOptIdx = parseInt(e.target.value, 10);
-      const item = results[chIdx];
-      if (item && item.options && item.options[chosenOptIdx]) {
-        const chosen = item.options[chosenOptIdx];
-        item.selected_option_index = chosenOptIdx;
-        item.url = chosen.url;
-        item.name = chosen.name || item.name;
-        item.quality = chosen.quality;
-        item.latency_ms = chosen.latency_ms;
-        item.status = chosen.status;
-        item.source = chosen.source;
-        item.country = chosen.country;
-        item.country_badge = chosen.country_badge;
-        item.match_confidence = chosen.match_confidence;
-        if (chosen.logo) item.logo = chosen.logo;
-        if (chosen.tvg_id) item.tvg_id = chosen.tvg_id;
-        if (chosen.category) item.category = chosen.category;
-
-        // Dynamically update URL and Status display in row
-        const urlEl = document.getElementById(`urlPreview_${containerId}_${chIdx}`);
-        if (urlEl) {
-          urlEl.textContent = chosen.url;
-          urlEl.title = chosen.url;
-        }
-        const statusEl = document.getElementById(`statusPill_${containerId}_${chIdx}`);
-        if (statusEl) {
-          statusEl.className = chosen.status === 'online' ? 'status-dot status-online' : 'status-dot status-warning';
-          statusEl.textContent = `● Online (${chosen.latency_ms}ms)`;
-        }
-        const metaEl = document.getElementById(`bulkOptMeta_${containerId}_${chIdx}`);
-        if (metaEl) {
-          metaEl.innerHTML = renderSourceMatchBadges(chosen);
-        }
-      }
-    });
-  });
-
-  // Attach test play buttons
-  wrap.querySelectorAll('[data-bulk-play-idx]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const idx = parseInt(btn.getAttribute('data-bulk-play-idx'), 10);
-      const item = results[idx];
-      if (item && item.url) {
-        playStreamUrl(item.name || item.requested_name, item.url, false, item.referrer || '', item.user_agent || '', item.play_mode || '');
-      }
-    });
-  });
-}
-
-async function runDedicatedSourceSearch() {
-  const q = document.getElementById('sourceFinderQuery').value.trim();
-  if (!q) {
-    showToast('Enter a channel name to search sources');
-    return;
-  }
-  const country = document.getElementById('sourceFinderCountryFilter') ? document.getElementById('sourceFinderCountryFilter').value : '';
-  const strict = (document.getElementById('sourceFinderStrictMode') && document.getElementById('sourceFinderStrictMode').checked) ? '1' : '0';
-  const probe = document.getElementById('sourceFinderProbeLive').checked ? '1' : '0';
-  const includeWeb = (document.getElementById('sourceFinderIncludeWeb') && document.getElementById('sourceFinderIncludeWeb').checked) ? '1' : '0';
-  const includeYt = (document.getElementById('sourceFinderIncludeYoutube') && document.getElementById('sourceFinderIncludeYoutube').checked) ? '1' : '0';
-  const includeRutube = (document.getElementById('sourceFinderIncludeRutube') && document.getElementById('sourceFinderIncludeRutube').checked) ? '1' : '0';
-  const includeTelevizo = (document.getElementById('sourceFinderIncludeTelevizo') && document.getElementById('sourceFinderIncludeTelevizo').checked) ? '1' : '0';
-  const includeSmotret = (document.getElementById('sourceFinderIncludeSmotret') && document.getElementById('sourceFinderIncludeSmotret').checked) ? '1' : '0';
-  const container = document.getElementById('sourceFinderResults');
-  container.innerHTML = `<div class="empty-state" style="padding:28px;"><p>🔎 Searching 38,000+ indexed streams, the open m3u8 web index, Televizo, RuTube, YouTube Live & web for "<strong>${escapeHtml(q)}</strong>"...</p></div>`;
-
-  try {
-    const data = await api(`/api/sources/search?q=${encodeURIComponent(q)}&probe=${probe}&include_web=${includeWeb}&include_yt=${includeYt}&include_rutube=${includeRutube}&include_televizo=${includeTelevizo}&include_smotret=${includeSmotret}&country=${encodeURIComponent(country)}&strict=${strict}`);
-    const sources = data.sources || [];
-    const replaceId = document.getElementById('sourceFinderReplaceChannelId').value;
-
-    if (sources.length === 0) {
-      container.innerHTML = `<div class="empty-state" style="padding:28px;"><p>No matching public stream sources found for "${escapeHtml(q)}". Try a broader keyword, change target country, or disable Max Accuracy mode.</p></div>`;
-      return;
-    }
-
-    container.innerHTML = sources
-      .map((s, idx) => {
-        const fallback = makeFallbackLogo(s.name);
-        const logoSrc = s.logo || fallback;
-        const statusHtml =
-          s.status === 'online'
-            ? `<span class="status-dot status-online">● Online ${s.latency_ms}ms</span>`
-            : s.status === 'offline'
-            ? `<span class="status-dot status-offline">● Offline</span>`
-            : `<span class="ch-cat-pill">Unprobed</span>`;
-
-        const countryBadgeHtml = s.country_badge
-          ? `<span class="ch-cat-pill" style="background:rgba(59,130,246,0.18); color:#93c5fd; border:1px solid rgba(59,130,246,0.3); font-weight:600;">${escapeHtml(s.country_badge)}</span>`
-          : '';
-
-        const confidenceHtml = s.match_confidence
-          ? `<span class="ch-cat-pill" style="background:${s.match_confidence >= 80 ? 'rgba(16,185,129,0.18)' : 'rgba(234,179,8,0.18)'}; color:${s.match_confidence >= 80 ? '#6ee7b7' : '#fde047'}; border:1px solid rgba(255,255,255,0.12); font-weight:700;">🎯 ${s.match_confidence}% Match</span>`
-          : '';
-
-        return `
-          <div class="source-row-card">
-            <div class="source-row-left">
-              <img class="ch-img-el" src="${escapeHtml(logoSrc)}" data-fallback="${escapeHtml(fallback)}" />
-              <div class="source-row-meta">
-                <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-                  <strong>${escapeHtml(s.name)}</strong>
-                  ${countryBadgeHtml}
-                  ${confidenceHtml}
-                  <span class="ch-cat-pill">${escapeHtml(s.quality || 'HD')}</span>
-                  <span class="ch-cat-pill">${escapeHtml(s.source)}</span>
-                  ${statusHtml}
-                </div>
-                <div class="source-row-url" title="${escapeHtml(s.url)}">${escapeHtml(s.url)}</div>
-              </div>
-            </div>
-            <div class="card-btn-group">
-              <button class="card-btn play-btn" data-play-idx="${idx}">▶ Test</button>
-              ${
-                replaceId
-                  ? `<button class="btn-sm btn-source-finder" data-apply-idx="${idx}">🔄 Replace Broken URL</button>`
-                  : `<button class="btn-sm btn-primary" data-add-idx="${idx}">＋ Add to Playlist</button>`
-              }
-            </div>
-          </div>
-        `;
-      })
-      .join('');
-
-    container.querySelectorAll('[data-play-idx]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const s = sources[parseInt(btn.getAttribute('data-play-idx'), 10)];
-        playStreamUrl(s.name, s.url, false, s.referrer || '', s.user_agent || '', s.play_mode || '');
-      });
-    });
-
-    container.querySelectorAll('[data-add-idx]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        try {
-          const s = sources[parseInt(btn.getAttribute('data-add-idx'), 10)];
-          await api('/api/import/commit', {
-            method: 'POST',
-            body: JSON.stringify({
-              playlist_id: state.currentPlaylistId,
-              channels: [
-                {
-                  name: s.name,
-                  url: s.url,
-                  logo: s.logo,
-                  category: s.category || 'Live TV',
-                  tvg_id: s.tvg_id,
-                  status: s.status,
-                  latency_ms: s.latency_ms,
-                },
-              ],
-              deduplicate_urls: false,
-              deduplicate_internal: false,
-            }),
-          });
-          showToast(`＋ Added "${s.name}" to playlist!`);
-          await loadPlaylists(state.currentPlaylistId);
-        } catch (err) {
-          showToast(`❌ ${err.message}`);
-        }
-      });
-    });
-
-    container.querySelectorAll('[data-apply-idx]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        try {
-          const s = sources[parseInt(btn.getAttribute('data-apply-idx'), 10)];
-          await api(`/api/playlists/${state.currentPlaylistId}/channels/update`, {
-            method: 'POST',
-            body: JSON.stringify({
-              id: replaceId,
-              url: s.url,
-              logo: s.logo || undefined,
-              tvg_id: s.tvg_id || undefined,
-              status: s.status === 'online' ? 'online' : 'unknown',
-            }),
-          });
-          showToast(`🔄 Updated stream source for channel!`);
-          closeModal('sourceFinderModal');
-          await loadPlaylists(state.currentPlaylistId);
-          if (!document.getElementById('brokenChannelsModal').classList.contains('hidden')) {
-            await refreshBrokenChannelsModal();
-          }
-        } catch (err) {
-          showToast(`❌ ${err.message}`);
-        }
-      });
-    });
-  } catch (err) {
-    container.innerHTML = `<div class="empty-state"><p>❌ ${escapeHtml(err.message)}</p></div>`;
-  }
-}
-
-// ---------------------------------------------------------------------------
-// 1b. GitHub & Open-Web Stream Discovery Tool
-// ---------------------------------------------------------------------------
-
-async function runGithubRepoSearch(customQuery = '') {
-  const queryInput = document.getElementById('githubRepoSearchQuery');
-  const q = (typeof customQuery === 'string' && customQuery.trim()) ? customQuery.trim() : (queryInput ? queryInput.value.trim() : '');
-  if (!q) {
-    showToast('Enter a keyword or click a quick topic (e.g. Sports, News, Movies)');
-    return;
-  }
-  if (queryInput) queryInput.value = q;
-
-  const btn = document.getElementById('btnRunGithubRepoSearch');
-  const wrap = document.getElementById('githubRepoResultsWrap');
-  if (btn) {
-    btn.disabled = true;
-    btn.textContent = '🔎 Searching GitHub, YouTube & Web...';
-  }
-  wrap.innerHTML = `<div class="empty-state" style="padding:28px;"><p>🌐 Searching the open m3u8 web index, GitHub IPTV repositories, YouTube Live & live web for "<strong>${escapeHtml(q)}</strong>"...</p></div>`;
-
-  try {
-    const [ghRes, webRes, ytRes] = await Promise.allSettled([
-      api(`/api/github/search-repos?q=${encodeURIComponent(q)}`),
-      api(`/api/sources/web-search?q=${encodeURIComponent(q)}&probe=1`),
-      api(`/api/sources/youtube-live?q=${encodeURIComponent(q)}&probe=1&limit=6`)
-    ]);
-
-    const repos = ghRes.status === 'fulfilled' ? (ghRes.value.repositories || []) : [];
-    const webStreams = webRes.status === 'fulfilled' ? (webRes.value.sources || []) : [];
-    const ytStreams = ytRes.status === 'fulfilled' ? (ytRes.value.sources || []) : [];
-
-    renderGithubSearchResults(repos, webStreams, ytStreams, q);
-  } catch (err) {
-    wrap.innerHTML = `<div class="empty-state"><p>❌ Search failed: ${escapeHtml(err.message)}</p></div>`;
-  } finally {
-    if (btn) {
-      btn.disabled = false;
-      btn.textContent = '🔎 Search GitHub & Web';
-    }
-  }
-}
-
-async function runYoutubeLiveSearch(customQuery = '') {
-  const queryInput = document.getElementById('ytLiveSearchQuery');
-  const q = (typeof customQuery === 'string' && customQuery.trim()) ? customQuery.trim() : (queryInput ? queryInput.value.trim() : '');
-  if (!q) {
-    showToast('Enter a channel name (e.g. Sky News, DW News, NASA TV)');
-    return;
-  }
-  if (queryInput) queryInput.value = q;
-
-  const btn = document.getElementById('btnRunYtLiveSearch');
-  const wrap = document.getElementById('githubRepoResultsWrap');
-  if (btn) {
-    btn.disabled = true;
-    btn.textContent = '▶️ Detecting YouTube Live...';
-  }
-  wrap.innerHTML = `<div class="empty-state" style="padding:28px;"><p>▶️ Probing YouTube & extracting verified live broadcast for "<strong>${escapeHtml(q)}</strong>"...</p></div>`;
-
-  try {
-    const res = await api(`/api/sources/youtube-live?q=${encodeURIComponent(q)}&probe=1&limit=8`);
-    const ytStreams = res.sources || [];
-    renderGithubSearchResults([], [], ytStreams, q);
-    if (ytStreams.length > 0) {
-      showToast(`▶️ Found ${ytStreams.length} verified YouTube Live channel(s)!`);
-    } else {
-      showToast(`⚠️ No live 24/7 broadcast currently found for "${q}"`);
-    }
-  } catch (err) {
-    wrap.innerHTML = `<div class="empty-state"><p>❌ YouTube search error: ${escapeHtml(err.message)}</p></div>`;
-  } finally {
-    if (btn) {
-      btn.disabled = false;
-      btn.textContent = '▶️ Detect YouTube Live';
-    }
-  }
-}
-
-function renderGithubSearchResults(repos, webStreams, ytStreams = [], query = '') {
-  const wrap = document.getElementById('githubRepoResultsWrap');
-  if (!wrap) return;
-
-  if (repos.length === 0 && webStreams.length === 0 && ytStreams.length === 0) {
-    wrap.innerHTML = `<div class="empty-state" style="padding:28px;"><p>No GitHub IPTV repositories, YouTube Live or web streams found for "${escapeHtml(query)}". Try another search keyword like "sports", "news", "lithuania", or "latino".</p></div>`;
-    return;
-  }
-
-  let html = '';
-
-  // 1. YouTube Live Streams section (if any)
-  if (ytStreams && ytStreams.length > 0) {
-    html += `
-      <div class="github-section-header" style="color:#f87171;">
-        <span>▶️ Verified YouTube 24/7 Live Television Feeds (${ytStreams.length})</span>
-        <small style="color:var(--text-muted); font-weight:normal;">Auto-refreshing permanent proxy streams</small>
-      </div>
-      <div class="source-results-container mb-12" style="max-height:240px; overflow-y:auto; margin-bottom:14px;">
-    `;
-    html += ytStreams.map((s, idx) => {
-      const fallback = makeFallbackLogo(s.name);
-      const logoSrc = s.logo || fallback;
-      const statusHtml = s.status === 'online'
-        ? `<span class="status-dot status-online">● Online ${s.latency_ms}ms</span>`
-        : `<span class="status-dot status-offline">● Offline</span>`;
-      const countryBadge = s.country_badge ? `<span class="ch-cat-pill">${escapeHtml(s.country_badge)}</span>` : '';
-      return `
-        <div class="source-row-card" style="border-color:rgba(239,68,68,0.3); background:rgba(239,68,68,0.06);">
-          <div class="source-row-left">
-            <img class="ch-img-el" src="${escapeHtml(logoSrc)}" data-fallback="${escapeHtml(fallback)}" />
-            <div class="source-row-meta">
-              <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-                <strong>${escapeHtml(s.name)}</strong>
-                ${countryBadge}
-                <span class="ch-cat-pill" style="background:rgba(239,68,68,0.2); color:#fca5a5; font-weight:700;">▶️ YouTube Live</span>
-                <span class="ch-cat-pill">${escapeHtml(s.quality || '1080p')}</span>
-                ${statusHtml}
-              </div>
-              <div class="source-row-url" title="${escapeHtml(s.url)}">${escapeHtml(s.url)}</div>
-            </div>
-          </div>
-          <div class="card-btn-group">
-            <button class="card-btn play-btn" data-yt-play-idx="${idx}">▶ Test</button>
-            <button class="btn-sm btn-primary" data-yt-add-idx="${idx}">＋ Add</button>
-          </div>
-        </div>
-      `;
-    }).join('');
-    html += `</div>`;
-  }
-
-  // 2. Live Web Streams section (if any)
-  if (webStreams.length > 0) {
-    html += `
-      <div class="github-section-header">
-        <span>🌐 Discovered Live Web & Direct Streams (${webStreams.length})</span>
-        <small style="color:var(--text-muted); font-weight:normal;">Directly discovered from web search index</small>
-      </div>
-      <div class="source-results-container mb-12" style="max-height:220px; overflow-y:auto; margin-bottom:14px;">
-    `;
-    html += webStreams.map((s, idx) => {
-      const fallback = makeFallbackLogo(s.name);
-      const logoSrc = s.logo || fallback;
-      const statusHtml = s.status === 'online'
-        ? `<span class="status-dot status-online">● Online ${s.latency_ms}ms</span>`
-        : `<span class="status-dot status-offline">● Offline</span>`;
-      return `
-        <div class="source-row-card">
-          <div class="source-row-left">
-            <img class="ch-img-el" src="${escapeHtml(logoSrc)}" data-fallback="${escapeHtml(fallback)}" />
-            <div class="source-row-meta">
-              <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-                <strong>${escapeHtml(s.name)}</strong>
-                <span class="ch-cat-pill">${escapeHtml(s.quality || 'HD')}</span>
-                <span class="ch-cat-pill">${escapeHtml(s.source || '🌐 Web Crawl')}</span>
-                ${statusHtml}
-              </div>
-              <div class="source-row-url" title="${escapeHtml(s.url)}">${escapeHtml(s.url)}</div>
-            </div>
-          </div>
-          <div class="card-btn-group">
-            <button class="card-btn play-btn" data-web-play-idx="${idx}">▶ Test</button>
-            <button class="btn-sm btn-primary" data-web-add-idx="${idx}">＋ Add</button>
-          </div>
-        </div>
-      `;
-    }).join('');
-    html += `</div>`;
-  }
-
-  // 3. GitHub Repositories section
-  if (repos.length > 0) {
-    html += `
-      <div class="github-section-header">
-        <span>🐙 Open Community IPTV Repositories on GitHub (${repos.length})</span>
-        <small style="color:var(--text-muted); font-weight:normal;">Community-maintained playlist collections</small>
-      </div>
-    `;
-
-    html += repos.map((repo, rIdx) => {
-      const filesHtml = (repo.files && repo.files.length > 0)
-        ? repo.files.map((f, fIdx) => `
-            <div class="github-file-row">
-              <div class="github-file-info">
-                <span>📄</span>
-                <span class="github-file-name">${escapeHtml(f.name)}</span>
-              </div>
-              <div class="github-file-actions">
-                <button type="button" class="btn btn-secondary btn-sm" data-preview-url="${escapeHtml(f.download_url)}" data-preview-title="${escapeHtml(repo.full_name + ' / ' + f.name)}">
-                  👁️ Inspect Channels
-                </button>
-                <button type="button" class="btn btn-primary btn-sm" data-import-gh-url="${escapeHtml(f.download_url)}" data-import-gh-name="${escapeHtml(repo.full_name)}">
-                  📥 Import All
-                </button>
-                <button type="button" class="btn btn-source-finder btn-sm" data-add-prov-url="${escapeHtml(f.download_url)}" data-add-prov-name="${escapeHtml(repo.full_name + ' (' + f.name + ')')}">
-                  🌐 Connect Source
-                </button>
-              </div>
-            </div>
-          `).join('')
-        : `<p style="font-size:0.78rem; color:#94a3b8; margin:4px 0;">No direct .m3u files found in root.</p>`;
-
-      return `
-        <div class="github-repo-card">
-          <div class="github-repo-header">
-            <div class="github-repo-title">
-              <span>🐙</span>
-              <a href="${escapeHtml(repo.html_url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(repo.full_name)}</a>
-            </div>
-            <div class="github-stars-badge">
-              ⭐ ${repo.stars.toLocaleString()} stars
-            </div>
-          </div>
-          <p class="github-repo-desc">${escapeHtml(repo.description || 'Public IPTV repository on GitHub')}</p>
-          <div class="github-files-list">
-            ${filesHtml}
-          </div>
-        </div>
-      `;
-    }).join('');
-  }
-
-  wrap.innerHTML = html;
-
-  // Attach YouTube Live action listeners
-  if (ytStreams && ytStreams.length > 0) {
-    wrap.querySelectorAll('[data-yt-play-idx]').forEach(btn => {
-      btn.addEventListener('click', () => {
-        const s = ytStreams[parseInt(btn.getAttribute('data-yt-play-idx'), 10)];
-        playStreamUrl(s.name, s.url, false, s.referrer || '', s.user_agent || '', s.play_mode || '');
-      });
-    });
-    wrap.querySelectorAll('[data-yt-add-idx]').forEach(btn => {
-      btn.addEventListener('click', async () => {
-        const s = ytStreams[parseInt(btn.getAttribute('data-yt-add-idx'), 10)];
-        try {
-          await api('/api/import/commit', {
-            method: 'POST',
-            body: JSON.stringify({
-              playlist_id: state.currentPlaylistId,
-              channels: [{
-                name: s.name,
-                url: s.url,
-                logo: s.logo,
-                category: s.category || 'Live TV',
-                tvg_id: s.tvg_id,
-                status: s.status,
-                latency_ms: s.latency_ms,
-              }],
-              deduplicate_urls: false,
-              deduplicate_internal: false,
-            }),
-          });
-          showToast(`＋ Added "${s.name}" to playlist!`);
-          await loadPlaylists(state.currentPlaylistId);
-        } catch (err) {
-          showToast(`❌ ${err.message}`);
-        }
-      });
-    });
-  }
-
-  // Attach Web Streams listeners
-  if (webStreams.length > 0) {
-    wrap.querySelectorAll('[data-web-play-idx]').forEach(btn => {
-      btn.addEventListener('click', () => {
-        const s = webStreams[parseInt(btn.getAttribute('data-web-play-idx'), 10)];
-        playStreamUrl(s.name, s.url, false, s.referrer || '', s.user_agent || '', s.play_mode || '');
-      });
-    });
-    wrap.querySelectorAll('[data-web-add-idx]').forEach(btn => {
-      btn.addEventListener('click', async () => {
-        const s = webStreams[parseInt(btn.getAttribute('data-web-add-idx'), 10)];
-        try {
-          await api('/api/import/commit', {
-            method: 'POST',
-            body: JSON.stringify({
-              playlist_id: state.currentPlaylistId,
-              channels: [{
-                name: s.name,
-                url: s.url,
-                logo: s.logo,
-                category: s.category || 'Live TV',
-                tvg_id: s.tvg_id,
-                status: s.status,
-                latency_ms: s.latency_ms,
-              }],
-              deduplicate_urls: false,
-              deduplicate_internal: false,
-            }),
-          });
-          showToast(`＋ Added "${s.name}" to playlist!`);
-          await loadPlaylists(state.currentPlaylistId);
-        } catch (err) {
-          showToast(`❌ ${err.message}`);
-        }
-      });
-    });
-  }
-
-  // Attach GitHub Repo file action listeners
-  wrap.querySelectorAll('[data-preview-url]').forEach(btn => {
-    btn.addEventListener('click', () => {
-      const url = btn.getAttribute('data-preview-url');
-      const title = btn.getAttribute('data-preview-title');
-      openGithubPlaylistPreview(url, title);
-    });
-  });
-
-  wrap.querySelectorAll('[data-import-gh-url]').forEach(btn => {
-    btn.addEventListener('click', () => {
-      const url = btn.getAttribute('data-import-gh-url');
-      const name = btn.getAttribute('data-import-gh-name');
-      importDiscoveredGithubPlaylistDirectly(url, name);
-    });
-  });
-
-  wrap.querySelectorAll('[data-add-prov-url]').forEach(btn => {
-    btn.addEventListener('click', () => {
-      const url = btn.getAttribute('data-add-prov-url');
-      const name = btn.getAttribute('data-add-prov-name');
-      addDiscoveredGithubAsProvider(name, url);
-    });
-  });
-}
-
-async function probeSourceKind(kind, btn) {
-  const out = document.getElementById('probeSourceResult');
-  if (btn) btn.disabled = true;
-  try {
-    const data = await api(`/api/sources/providers/probe?type=${encodeURIComponent(kind)}`);
-    const ok = data.status === 'ok';
-    if (out) {
-      out.classList.remove('hidden');
-      out.style.color = ok ? '#6ee7b7' : '#f8b4b4';
-      out.textContent = `${ok ? '✅' : '⚠️'} ${kind}: ${data.status} (HTTP ${data.http_status || '—'}) — ${data.detail || ''}`;
-    }
-  } catch (err) {
-    if (out) {
-      out.classList.remove('hidden');
-      out.style.color = '#f8b4b4';
-      out.textContent = `❌ ${kind}: ${err.message}`;
-    }
-  } finally {
-    if (btn) btn.disabled = false;
-  }
-}
-
-async function addDiscoveredGithubAsProvider(name, url) {
-  try {
-    const res = await api('/api/sources/providers/add', {
-      method: 'POST',
-      body: JSON.stringify({
-        name,
-        url,
-        badge: '🐙 GitHub',
-        provider_type: 'github_m3u',
-      }),
-    });
-    showToast(`🎉 Connected "${name}" as a stream provider!`);
-    await loadSourceProviders();
-  } catch (err) {
-    showToast(`❌ ${err.message}`);
-  }
-}
-
-async function openGithubPlaylistPreview(downloadUrl, title = '') {
-  state.currentGithubPreviewUrl = downloadUrl;
-  state.currentGithubPreviewTitle = title;
-  state.githubPreviewData = null;
-
-  const titleEl = document.getElementById('githubPreviewModalTitle');
-  const subEl = document.getElementById('githubPreviewModalSubtitle');
-  if (titleEl) titleEl.textContent = `🐙 Inspect: ${title || 'GitHub Playlist'}`;
-  if (subEl) subEl.textContent = downloadUrl;
-
-  const filterInput = document.getElementById('githubPreviewFilterInput');
-  if (filterInput) filterInput.value = '';
-
-  const wrap = document.getElementById('githubPreviewChannelsWrap');
-  if (wrap) {
-    wrap.innerHTML = `<div class="empty-state" style="padding:28px;"><p>⏳ Downloading & parsing playlist from GitHub...</p></div>`;
-  }
-
-  openModal('githubPreviewModal');
-
-  try {
-    const data = await api('/api/github/preview-playlist', {
-      method: 'POST',
-      body: JSON.stringify({ url: downloadUrl }),
-    });
-    if (data.error) {
-      if (wrap) wrap.innerHTML = `<div class="empty-state"><p>❌ ${escapeHtml(data.error)}</p></div>`;
-      return;
-    }
-    state.githubPreviewData = data;
-    renderGithubPreviewChannelsTable(data.channels || []);
-  } catch (err) {
-    if (wrap) wrap.innerHTML = `<div class="empty-state"><p>❌ Error loading preview: ${escapeHtml(err.message)}</p></div>`;
-  }
-}
-
-function renderGithubPreviewChannelsTable(channels) {
-  const wrap = document.getElementById('githubPreviewChannelsWrap');
-  if (!wrap) return;
-
-  if (!channels || channels.length === 0) {
-    wrap.innerHTML = `<div class="empty-state" style="padding:24px;"><p>No channels found in this playlist preview.</p></div>`;
-    return;
-  }
-
-  wrap.innerHTML = `
-    <table class="channels-table">
-      <thead>
-        <tr>
-          <th style="width:50px;">#</th>
-          <th>Channel</th>
-          <th>Category</th>
-          <th>Stream URL</th>
-          <th>Status</th>
-          <th style="width:130px; text-align:right;">Actions</th>
-        </tr>
-      </thead>
-      <tbody>
-        ${channels.map((ch, idx) => {
-          const fallback = makeFallbackLogo(ch.name);
-          const logoSrc = ch.logo || fallback;
-          const statusDot = ch.status === 'online'
-            ? `<span class="status-dot status-online">● Online ${ch.latency_ms || ''}ms</span>`
-            : ch.status === 'offline'
-            ? `<span class="status-dot status-offline">● Offline</span>`
-            : `<span class="ch-cat-pill">Unchecked</span>`;
-
-          return `
-            <tr data-preview-idx="${idx}">
-              <td style="color:#64748b; font-size:0.75rem;">${idx + 1}</td>
-              <td>
-                <div class="ch-flex">
-                  <img class="ch-img-el" src="${escapeHtml(logoSrc)}" data-fallback="${escapeHtml(fallback)}" />
-                  <div>
-                    <div style="font-weight:600; font-size:0.88rem;">${escapeHtml(ch.name)}</div>
-                    ${ch.tvg_id ? `<div style="font-size:0.72rem; color:#64748b;">${escapeHtml(ch.tvg_id)}</div>` : ''}
-                  </div>
-                </div>
-              </td>
-              <td><span class="ch-cat-pill">${escapeHtml(ch.category || 'Live TV')}</span></td>
-              <td><div class="url-cell" title="${escapeHtml(ch.url)}">${escapeHtml(ch.url)}</div></td>
-              <td class="preview-status-cell">${statusDot}</td>
-              <td style="text-align:right;">
-                <div style="display:inline-flex; gap:6px;">
-                  <button type="button" class="btn-sm btn-secondary" data-play-prev-idx="${idx}">▶</button>
-                  <button type="button" class="btn-sm btn-primary" data-import-prev-idx="${idx}">＋ Import</button>
-                </div>
-              </td>
-            </tr>
-          `;
-        }).join('')}
-      </tbody>
-    </table>
-  `;
-
-  // Attach per-channel actions
-  wrap.querySelectorAll('[data-play-prev-idx]').forEach(btn => {
-    btn.addEventListener('click', () => {
-      const idx = parseInt(btn.getAttribute('data-play-prev-idx'), 10);
-      const ch = channels[idx];
-      if (ch) playStreamUrl(ch.name, ch.url, false, ch.referrer || '', ch.user_agent || '', ch.play_mode || '');
-    });
-  });
-
-  wrap.querySelectorAll('[data-import-prev-idx]').forEach(btn => {
-    btn.addEventListener('click', async () => {
-      const idx = parseInt(btn.getAttribute('data-import-prev-idx'), 10);
-      const ch = channels[idx];
-      if (!ch) return;
-      try {
-        await api('/api/import/commit', {
-          method: 'POST',
-          body: JSON.stringify({
-            playlist_id: state.currentPlaylistId,
-            channels: [{
-              name: ch.name,
-              url: ch.url,
-              logo: ch.logo,
-              category: ch.category || 'Live TV',
-              tvg_id: ch.tvg_id,
-              status: ch.status || 'unknown',
-            }],
-            deduplicate_urls: false,
-            deduplicate_internal: false,
-          }),
-        });
-        showToast(`＋ Imported "${ch.name}" to playlist!`);
-        btn.textContent = '✓ Added';
-        btn.disabled = true;
-        await loadPlaylists(state.currentPlaylistId);
-      } catch (err) {
-        showToast(`❌ ${err.message}`);
-      }
-    });
-  });
-}
-
-async function probeGithubPreviewChannels() {
-  if (!state.githubPreviewData || !state.githubPreviewData.channels) {
-    showToast('No channels to probe in preview');
-    return;
-  }
-  const btn = document.getElementById('btnProbeGithubPreviewChannels');
-  if (btn) {
-    btn.disabled = true;
-    btn.textContent = '🩺 Probing Preview Streams...';
-  }
-  const channels = state.githubPreviewData.channels.slice(0, 30);
-  try {
-    const urls = channels.map(c => c.url);
-    const res = await api('/api/channels/check-batch', {
-      method: 'POST',
-      body: JSON.stringify({ urls }),
-    });
-    const results = res.results || {};
-    channels.forEach(ch => {
-      if (results[ch.url]) {
-        ch.status = results[ch.url].status;
-        ch.latency_ms = results[ch.url].latency_ms;
-      }
-    });
-    renderGithubPreviewChannelsTable(state.githubPreviewData.channels);
-    showToast('🩺 Probed streams in playlist preview!');
-  } catch (err) {
-    showToast(`❌ Probe failed: ${err.message}`);
-  } finally {
-    if (btn) {
-      btn.disabled = false;
-      btn.textContent = '🩺 Probe Preview Streams';
-    }
-  }
-}
-
-async function importAllGithubPreviewChannels() {
-  if (!state.githubPreviewData || !state.githubPreviewData.channels || state.githubPreviewData.channels.length === 0) {
-    showToast('No channels available to import');
-    return;
-  }
-  const filterVal = (document.getElementById('githubPreviewFilterInput')?.value || '').toLowerCase().trim();
-  const toImport = state.githubPreviewData.channels.filter(ch => {
-    if (!filterVal) return true;
-    return (ch.name || '').toLowerCase().includes(filterVal) || (ch.category || '').toLowerCase().includes(filterVal);
-  });
-
-  if (toImport.length === 0) {
-    showToast('No matching channels to import');
-    return;
-  }
-
-  const btn = document.getElementById('btnImportAllGithubPreview');
-  if (btn) {
-    btn.disabled = true;
-    btn.textContent = `📥 Importing ${toImport.length}...`;
-  }
-
-  try {
-    const res = await api('/api/import/commit', {
-      method: 'POST',
-      body: JSON.stringify({
-        playlist_id: state.currentPlaylistId,
-        channels: toImport.map(ch => ({
-          name: ch.name,
-          url: ch.url,
-          logo: ch.logo,
-          category: ch.category || 'Live TV',
-          tvg_id: ch.tvg_id,
-          status: ch.status || 'unknown',
-        })),
-        deduplicate_urls: true,
-        deduplicate_internal: true,
-      }),
-    });
-    showToast(`🎉 Imported ${res.inserted} channels into your playlist!`);
-    closeModal('githubPreviewModal');
-    await loadPlaylists(state.currentPlaylistId);
-  } catch (err) {
-    showToast(`❌ ${err.message}`);
-  } finally {
-    if (btn) {
-      btn.disabled = false;
-      btn.textContent = '📥 Import Channels to Playlist';
-    }
-  }
-}
-
-async function importDiscoveredGithubPlaylistDirectly(downloadUrl, repoName) {
-  showToast(`⏳ Loading channels from ${repoName}...`);
-  try {
-    const data = await api('/api/github/preview-playlist', {
-      method: 'POST',
-      body: JSON.stringify({ url: downloadUrl }),
-    });
-    if (data.error) {
-      showToast(`❌ ${data.error}`);
-      return;
-    }
-    const channels = data.channels || [];
-    if (channels.length === 0) {
-      showToast('⚠️ No channels found in this GitHub playlist');
-      return;
-    }
-    const res = await api('/api/import/commit', {
-      method: 'POST',
-      body: JSON.stringify({
-        playlist_id: state.currentPlaylistId,
-        channels: channels.map(ch => ({
-          name: ch.name,
-          url: ch.url,
-          logo: ch.logo,
-          category: ch.category || 'Live TV',
-          tvg_id: ch.tvg_id,
-          status: 'unknown',
-        })),
-        deduplicate_urls: true,
-        deduplicate_internal: true,
-      }),
-    });
-    showToast(`🎉 Imported ${res.inserted} channels from ${repoName}!`);
-    await loadPlaylists(state.currentPlaylistId);
-  } catch (err) {
-    showToast(`❌ ${err.message}`);
-  }
-}
-
-async function searchSourcesInsideChannelModal() {
-  const q = document.getElementById('chName').value.trim();
-  const tvgId = document.getElementById('chTvgId').value.trim();
-  if (!q) {
-    showToast('Type a Channel Name first, then click Find Stream');
-    return;
-  }
-  const btn = document.getElementById('btnModalFindSource');
-  if (btn) {
-    btn.disabled = true;
-    btn.textContent = '🔎 Finding...';
-  }
-  const box = document.getElementById('modalSourceCandidatesBox');
-  const list = document.getElementById('modalSourceCandidatesList');
-  const statusEl = document.getElementById('modalSourceStatusText');
-
-  box.classList.remove('hidden');
-  statusEl.textContent = `🔎 Searching 38,000+ indexed streams, the open m3u8 web index, Televizo, RuTube & YouTube for "${q}"...`;
-  list.innerHTML = '';
-
-  try {
-    const data = await api(`/api/sources/search?q=${encodeURIComponent(q)}&tvg_id=${encodeURIComponent(tvgId)}&probe=1&include_televizo=1&include_rutube=1&include_yt=1`);
-    const sources = data.sources || [];
-    statusEl.textContent = `Found ${sources.length} stream source(s) for "${q}"`;
-
-    if (sources.length === 0) {
-      list.innerHTML = `
-        <div style="padding:10px 0; color:#94a3b8; font-size:0.82rem;">
-          No indexed sources matched "${escapeHtml(q)}".
-          <button type="button" class="btn-sm btn-primary" id="btnInlineTelevizoExtract" style="margin-left:8px;">
-            📺 Try Televizo Live Extract
-          </button>
-        </div>
-      `;
-      const btnInline = document.getElementById('btnInlineTelevizoExtract');
-      if (btnInline) {
-        btnInline.addEventListener('click', () => extractTelevizoForModalChannel());
-      }
-      return;
-    }
-
-    list.innerHTML = sources
-      .map((s, idx) => {
-        const badge =
-          s.status === 'online'
-            ? `<span class="status-dot status-online">● Online ${s.latency_ms}ms</span>`
-            : `<span class="status-dot status-offline">● Offline</span>`;
-        return `
-          <div class="source-row-card" style="padding:8px 10px;">
-            <div class="source-row-meta">
-              <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
-                <strong>${escapeHtml(s.name)}</strong>
-                <span class="ch-cat-pill">${escapeHtml(s.quality || 'HD')}</span>
-                <span class="ch-cat-pill">${escapeHtml(s.source || 'Stream')}</span>
-                ${badge}
-              </div>
-              <div class="source-row-url">${escapeHtml(s.url)}</div>
-            </div>
-            <button type="button" class="btn-sm btn-source-finder" data-pick-src="${idx}">Use This Stream</button>
-          </div>
-        `;
-      })
-      .join('');
-
-    list.querySelectorAll('[data-pick-src]').forEach((btnPick) => {
-      btnPick.addEventListener('click', () => {
-        const s = sources[parseInt(btnPick.getAttribute('data-pick-src'), 10)];
-        document.getElementById('chUrl').value = s.url;
-        if (s.logo && !document.getElementById('chLogo').value) {
-          document.getElementById('chLogo').value = s.logo;
-          document.getElementById('chLogoPreview').src = s.logo;
-        }
-        if (s.tvg_id && !document.getElementById('chTvgId').value) {
-          document.getElementById('chTvgId').value = s.tvg_id;
-        }
-        showToast('✓ Applied working stream URL!');
-      });
-    });
-  } catch (err) {
-    statusEl.textContent = `❌ ${err.message}`;
-  } finally {
-    if (btn) {
-      btn.disabled = false;
-      btn.textContent = '🔎 Find Stream';
-    }
-  }
-}
-
-async function extractTelevizoForModalChannel() {
-  const name = document.getElementById('chName').value.trim();
-  const url = document.getElementById('chUrl').value.trim();
-  const target = name || url;
-  if (!target) {
-    showToast('Enter a Channel Name or current URL first');
-    return;
-  }
-  const btn = document.getElementById('btnModalTelevizoExtract');
-  if (btn) {
-    btn.disabled = true;
-    btn.textContent = '📺 Extracting...';
-  }
-  showToast(`📺 Extracting fresh live token from televizo.live for "${target}"...`);
-  try {
-    const res = await api('/api/televizo/extract', {
-      method: 'POST',
-      body: JSON.stringify({ name: target }),
-    });
-    if (res.stream && res.stream.url) {
-      document.getElementById('chUrl').value = res.stream.url;
-      if (res.stream.logo && !document.getElementById('chLogo').value) {
-        document.getElementById('chLogo').value = res.stream.logo;
-        document.getElementById('chLogoPreview').src = res.stream.logo;
-      }
-      showToast(`✅ Extracted fresh live stream: ${res.stream.name} (${res.stream.latency_ms}ms)!`);
-    } else {
-      showToast(`⚠️ No live stream found on televizo.live for "${target}"`);
-    }
-  } catch (err) {
-    showToast(`❌ Televizo extract failed: ${err.message}`);
-  } finally {
-    if (btn) {
-      btn.disabled = false;
-      btn.textContent = '📺 Televizo Live';
-    }
-  }
-}
-
-let _progressPollTimer = null;
-
-function renderProgressOverlay(taskKey, data) {
-  const banner = document.getElementById('globalProgressBanner');
-  if (!banner) return;
-  const labels = {
-    televizo_sync: '📺 Televizo Stream Sync',
-    bulk_search: '🔎 Multi-Source Channel Search',
-    fallback_guard: '🛡️ 2-Hour Fallback Guard',
+/* ZEMYIPTV admin panel. Plain browser JavaScript, no build step. */
+'use strict';
+
+(function () {
+  const $ = (selector, root) => (root || document).querySelector(selector);
+  const $$ = (selector, root) => Array.from((root || document).querySelectorAll(selector));
+  const modal = $('#modal');
+  const sidePanel = $('#side-panel');
+  const popover = $('#popover');
+  const pageEl = $('#page');
+
+  const ICONS = {
+    search: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>',
+    dots: '<svg viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg>',
+    plus: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>',
+    copy: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h8"/></svg>',
+    download: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11M8 11l4 4 4-4M5 20h14"/></svg>',
+    upload: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20V9M8 13l4-4 4 4M5 4h14"/></svg>',
+    play: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>',
+    trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13"/></svg>',
+    edit: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9l-4-4L4 16z"/></svg>',
+    check: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></svg>',
+    refresh: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0-2.3 6.4"/><path d="M20 4v7h-7"/></svg>',
+    x: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>',
+    link: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7L11.6 6.7"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1.4-1.4"/></svg>',
+    external: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v5H5V6h5"/></svg>',
+    chevronLeft: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M15 18l-6-6 6-6"/></svg>',
+    chevronRight: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M9 6l6 6-6 6"/></svg>',
+    chevronRightSmall: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M9 6l6 6-6 6"/></svg>',
+    folder: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
+    tv: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M10 9.5l5 2.5-5 2.5z"/></svg>',
+    menu: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>',
+    panelLeft: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>',
+    logout: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4h4a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4"/><path d="M10 8l-4 4 4 4M6 12h9"/></svg>'
   };
-  const titleEl = document.getElementById('gpTitle');
-  const pctEl = document.getElementById('gpPercent');
-  const barEl = document.getElementById('gpBar');
-  const detailEl = document.getElementById('gpDetail');
 
-  banner.classList.remove('hidden');
-  if (titleEl) titleEl.textContent = labels[taskKey] || '🔄 Processing...';
-  const pct = data.percent || 0;
-  if (pctEl) pctEl.textContent = `${pct}% (${data.current || 0}/${data.total || 0})`;
-  if (barEl) barEl.style.width = `${pct}%`;
-  if (detailEl) detailEl.textContent = data.message || data.current_item || 'Working...';
-}
+  const state = {
+    user: null,
+    page: 'playlists',
+    playlists: [],
+    detail: null,
+    sources: [],
+    monitor: { q: '', status: 'attention', playlist: '', sort: 'status', page: 1, total: 0, items: [] }
+  };
 
-function startProgressPolling(taskKey) {
-  if (_progressPollTimer) clearInterval(_progressPollTimer);
-  renderProgressOverlay(taskKey, { active: true, current: 0, total: 0, percent: 5, message: 'Starting...' });
-  _progressPollTimer = setInterval(async () => {
+  // ---------------------------------------------------------------------
+  // Helpers
+  // ---------------------------------------------------------------------
+
+  function esc(value) {
+    return String(value == null ? '' : value)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
+  function safeUrl(value) {
+    const url = String(value || '').trim();
+    return /^https?:\/\//i.test(url) ? esc(url) : '';
+  }
+
+  function fmtDate(epoch) {
+    if (!epoch) return '—';
+    const date = new Date(Number(epoch) * 1000);
+    if (Number.isNaN(date.getTime())) return '—';
+    return date.toLocaleString(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  }
+
+  function fmtShortDate(epoch) {
+    if (!epoch) return '—';
+    const date = new Date(Number(epoch) * 1000);
+    if (Number.isNaN(date.getTime())) return '—';
+    return date.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+  }
+
+  function fmtAgo(epoch) {
+    if (!epoch) return 'never';
+    const seconds = Math.max(0, Math.floor(Date.now() / 1000 - Number(epoch)));
+    if (seconds < 60) return 'just now';
+    if (seconds < 3600) return Math.floor(seconds / 60) + ' min ago';
+    if (seconds < 86400) return Math.floor(seconds / 3600) + ' h ago';
+    return Math.floor(seconds / 86400) + ' d ago';
+  }
+
+  function fmtMs(ms) {
+    const value = Number(ms || 0);
+    if (!value) return '—';
+    return value >= 1000 ? (value / 1000).toFixed(1) + ' s' : value + ' ms';
+  }
+
+  function fmtCount(value) {
+    return Number(value || 0).toLocaleString();
+  }
+
+  function plural(count, one, many) {
+    const value = Number(count || 0);
+    return fmtCount(value) + ' ' + (value === 1 ? one : (many || one + 's'));
+  }
+
+  function statusInfo(status, note, checkedAt) {
+    const map = {
+      online: ['Online', 'online'],
+      offline: ['Offline', 'offline'],
+      unknown: [checkedAt ? 'Unknown' : 'Not checked', 'unknown'],
+      warning: ['Expiring', 'warning']
+    };
+    const [label, cls] = map[status] || ['Not checked', 'unknown'];
+    const extra = note ? `<span class="cell-sub">${esc(note)}</span>` : '';
+    return `<span class="status status-${cls}">${label}</span>${extra}`;
+  }
+
+  function toast(message, kind) {
+    const node = document.createElement('div');
+    node.className = 'toast' + (kind === 'error' ? ' error' : '');
+    node.textContent = message;
+    $('#toasts').appendChild(node);
+    setTimeout(() => { node.style.opacity = '0'; }, 4200);
+    setTimeout(() => node.remove(), 4700);
+  }
+
+  function sleep(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
+
+  function debounce(fn, wait) {
+    let handle;
+    return function () { clearTimeout(handle); handle = setTimeout(() => fn.apply(this, arguments), wait); };
+  }
+
+  class ApiError extends Error {
+    constructor(message, status, body) {
+      super(message);
+      this.status = status;
+      this.body = body || {};
+    }
+  }
+
+  async function api(path, options) {
+    const opts = options || {};
+    const init = { method: opts.method || 'GET', headers: {}, credentials: 'same-origin' };
+    if (opts.body !== undefined) {
+      init.headers['Content-Type'] = 'application/json';
+      init.body = JSON.stringify(opts.body);
+    }
+    if (init.method !== 'GET') init.headers['X-Requested-With'] = 'zemy-admin';
+    let response;
     try {
-      const res = await fetch('/api/progress').then((r) => r.json());
-      const prog = res.progress || {};
-      const item = prog[taskKey];
-      if (!item) return;
-      renderProgressOverlay(taskKey, item);
-      if (!item.active && item.updated_at > 0) {
-        clearInterval(_progressPollTimer);
-        _progressPollTimer = null;
-        setTimeout(() => {
-          const b = document.getElementById('globalProgressBanner');
-          if (b) b.classList.add('hidden');
-          if (taskKey === 'televizo_sync' && state.currentPlaylistId) {
-            loadPlaylists(state.currentPlaylistId);
-          }
-        }, 2800);
+      response = await fetch(path, init);
+    } catch (error) {
+      throw new ApiError('The server could not be reached.', 0);
+    }
+    let data = null;
+    const type = response.headers.get('Content-Type') || '';
+    try { data = type.includes('application/json') ? await response.json() : null; } catch (error) { data = null; }
+    if (!response.ok) {
+      if (response.status === 401 && state.user && !opts.keepSession) {
+        state.user = null;
+        showLogin('Your session has expired. Sign in again.');
       }
-    } catch (_) {}
-  }, 800);
-}
-
-function stopProgressPolling() {
-  if (_progressPollTimer) {
-    clearInterval(_progressPollTimer);
-    _progressPollTimer = null;
-  }
-  setTimeout(() => {
-    const b = document.getElementById('globalProgressBanner');
-    if (b) b.classList.add('hidden');
-  }, 2000);
-}
-
-async function syncTelevizoPlaylist(btnEl) {
-  if (!state.currentPlaylistId) {
-    showToast('Select a playlist first');
-    return;
-  }
-  if (btnEl) {
-    btnEl.disabled = true;
-    btnEl.textContent = '📺 Syncing Televizo...';
-  }
-  showToast('📺 Connecting to televizo.live & extracting fresh tokens for matching channels...');
-  startProgressPolling('televizo_sync');
-  try {
-    const res = await api('/api/televizo/sync-playlist', {
-      method: 'POST',
-      body: JSON.stringify({ playlist_id: state.currentPlaylistId }),
-    });
-    showToast(`🎉 ${res.message || `Televizo sync started for ${res.matched || 0} channels!`}`);
-    await loadPlaylists(state.currentPlaylistId);
-    if (!document.getElementById('brokenChannelsModal').classList.contains('hidden')) {
-      await refreshBrokenChannelsModal();
+      throw new ApiError((data && (data.error || data.message)) || ('Request failed (' + response.status + ')'), response.status, data);
     }
-  } catch (err) {
-    stopProgressPolling();
-    showToast(`❌ Televizo sync failed: ${err.message}`);
-  } finally {
-    if (btnEl) {
-      btnEl.disabled = false;
-      btnEl.textContent = '📺 Sync Televizo';
+    return data;
+  }
+
+  function busy(button, isBusy, label) {
+    if (!button) return;
+    if (isBusy) {
+      button.dataset.label = button.textContent;
+      button.setAttribute('aria-busy', 'true');
+      button.disabled = true;
+      button.innerHTML = '<span class="spinner"></span>' + esc(label || 'Working');
+    } else {
+      button.removeAttribute('aria-busy');
+      button.disabled = false;
+      if (button.dataset.label) {
+        button.textContent = button.dataset.label;
+        delete button.dataset.label;
+      }
     }
   }
-}
 
-// ---------------------------------------------------------------------------
-// 2. 🚨 Non-Working Channels Center & 3x/Day Scheduled Health Monitor
-// ---------------------------------------------------------------------------
-
-async function openBrokenChannelsCenter() {
-  openModal('brokenChannelsModal');
-  await refreshBrokenChannelsModal();
-}
-
-function populateBrokenBulkTextarea() {
-  const broken = (state.schedulerData?.broken_channels || []).filter(
-    (c) => !state.currentPlaylistId || c.playlist_id === state.currentPlaylistId
-  );
-  const names = broken.slice(0, 100).map((c) => c.name);
-  document.getElementById('brokenBulkNamesTextarea').value = names.join('\n');
-  updateBulkSourceLineCounter('brokenBulkNamesTextarea', 'brokenBulkLineCount');
-}
-
-async function refreshBrokenChannelsModal() {
-  const wrap = document.getElementById('brokenChannelsListWrap');
-  wrap.innerHTML = `<div style="padding:24px;text-align:center;color:#94a3b8;">Loading non-working channels & 3x/day schedule...</div>`;
-
-  try {
-    const data = await api('/api/scheduler/status');
-    state.schedulerData = data;
-    const sched = data.scheduler || {};
-    const broken = (data.broken_channels || []).filter(
-      (c) => !state.currentPlaylistId || c.playlist_id === state.currentPlaylistId
-    );
-
-    const cpd = sched.checks_per_day || 12;
-    const freqText = cpd === 12 ? '12x / Day (Every 2h)' : `${cpd}x / Day`;
-    document.getElementById('schedFrequencyBadge').textContent = freqText;
-    document.getElementById('schedFrequencySelect').value = String(cpd);
-    const failovers = sched.total_failovers || 0;
-    const badgeFailover = document.getElementById('schedFailoversBadge');
-    if (badgeFailover) badgeFailover.textContent = `${failovers} Auto-Failovers`;
-    document.getElementById('schedTimestampsText').textContent =
-      `Last check: ${formatTimeAgo(sched.last_run_at)} · Next scheduled check: ${formatTimeUntil(sched.next_run_at)}`;
-
-    const tvRenew = data.televizo_renew || {};
-    const tvBadge = document.getElementById('televizoRenewBadge');
-    if (tvBadge) {
-      const secs = tvRenew.interval_seconds || (tvRenew.interval_hours || 5) * 3600;
-      const tvEvery = secs < 3600 ? `${Math.round(secs / 60)}m` : `${Math.round(secs / 3600)}h`;
-      tvBadge.textContent = tvRenew.is_running ? '🔄 Televizo: Syncing Now...' : `🔄 Televizo Auto-Renew: Every ${tvEvery}`;
+  async function async_copy(text) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch (error) {
+      try {
+        const area = document.createElement('textarea');
+        area.value = text;
+        area.style.position = 'fixed';
+        area.style.opacity = '0';
+        document.body.appendChild(area);
+        area.select();
+        const ok = document.execCommand('copy');
+        area.remove();
+        return ok;
+      } catch (fallbackError) {
+        return false;
+      }
     }
-    const tvMeta = document.getElementById('televizoRenewMeta');
-    if (tvMeta) {
-      const nextTxt = formatTimeUntil(tvRenew.next_run_at);
-      const lastRenewed = tvRenew.last_renewed_count || 0;
-      tvMeta.textContent = `Next Televizo Token Refresh: in ${nextTxt} · Last renewed: ${lastRenewed} channels`;
-    }
+  }
 
-    if (!document.getElementById('brokenBulkNamesTextarea').value.trim() && broken.length > 0) {
-      populateBrokenBulkTextarea();
-    }
+  // ---------------------------------------------------------------------
+  // Dialog, side panel and menu primitives
+  // ---------------------------------------------------------------------
 
-    if (broken.length === 0) {
-      wrap.innerHTML = `
-        <div class="empty-state" style="padding:40px; border:none;">
-          <h3>🎉 Zero Non-Working Channels in This Playlist!</h3>
-          <p>All checked channels are currently responding. ZEMYIPTV automatically checks your channels ${sched.checks_per_day || 3} times a day, or you can use <strong>🔎 Find Source by Name List (≤100)</strong> above to add new channels.</p>
+  let dialogSubmit = null;
+
+  function closeDialog() {
+    dialogSubmit = null;
+    if (modal.open) modal.close();
+    modal.innerHTML = '';
+  }
+
+  function openDialog(opts) {
+    const submitLabel = opts.submitLabel || 'Save';
+    const cancelLabel = opts.cancelLabel || 'Cancel';
+    modal.innerHTML = `
+      <form novalidate>
+        <div class="dialog-head">
+          <div>
+            <h2 id="modal-title">${esc(opts.title)}</h2>
+            ${opts.subtitle ? `<p class="dialog-sub">${esc(opts.subtitle)}</p>` : ''}
+          </div>
+          <button type="button" class="icon-btn" data-close aria-label="Close">${ICONS.x}</button>
         </div>
-      `;
-      return;
-    }
+        <div class="dialog-body">
+          <div class="alert alert-error dialog-error" hidden></div>
+          ${opts.body || ''}
+        </div>
+        <div class="dialog-foot">
+          <button type="button" class="btn" data-close>${esc(cancelLabel)}</button>
+          <button type="submit" class="btn ${opts.danger ? 'btn-danger' : 'btn-primary'}">${esc(submitLabel)}</button>
+        </div>
+      </form>`;
+    const form = $('form', modal);
+    const errorBox = $('.dialog-error', modal);
+    $$('[data-close]', modal).forEach((button) => button.addEventListener('click', closeDialog));
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const submit = $('button[type="submit"]', modal);
+      errorBox.hidden = true;
+      busy(submit, true, 'Saving');
+      try {
+        const keepOpen = dialogSubmit ? await dialogSubmit(form) : false;
+        if (!keepOpen) closeDialog();
+      } catch (error) {
+        errorBox.textContent = error.message || 'Something went wrong.';
+        errorBox.hidden = false;
+      } finally {
+        if (!modal.open) return;
+        busy(submit, false);
+      }
+    });
+    dialogSubmit = opts.onSubmit || null;
+    modal.addEventListener('cancel', () => { dialogSubmit = null; }, { once: true });
+    modal.addEventListener('close', () => { dialogSubmit = null; }, { once: true });
+    modal.showModal();
+    const first = $('input:not([type="hidden"]):not([type="checkbox"]), textarea, select', modal);
+    if (first) first.focus();
+  }
 
-    wrap.innerHTML = `
-      <table class="channels-table">
-        <thead>
-          <tr>
-            <th>Channel (${broken.length} broken)</th>
-            <th>Category</th>
-            <th>Broken Stream URL</th>
-            <th>Failure Reason</th>
-            <th>Last Checked</th>
-            <th width="310">Fix or Remove</th>
-          </tr>
-        </thead>
-        <tbody>
-          ${broken
-            .map(
-              (ch) => `
-            <tr>
-              <td><strong>${escapeHtml(ch.name)}</strong></td>
-              <td><span class="ch-cat-pill">${escapeHtml(ch.category)}</span></td>
-              <td><div class="ch-url-preview" style="max-width:210px;">${escapeHtml(ch.url)}</div></td>
-              <td><span class="status-dot status-offline">${escapeHtml(ch.last_error || 'Offline')}</span></td>
-              <td><small>${formatTimeAgo(ch.last_checked_at)}</small></td>
-              <td>
-                <div class="card-btn-group">
-                  <button class="card-btn" style="color:#6ee7b7;border-color:rgba(16,185,129,0.4);" data-broken-act="source" data-id="${escapeHtml(ch.id)}" data-pid="${escapeHtml(ch.playlist_id)}">🔎 Find Source</button>
-                  <button class="card-btn" data-broken-act="edit" data-id="${escapeHtml(ch.id)}" data-pid="${escapeHtml(ch.playlist_id)}">✏️ Edit</button>
-                  <button class="card-btn" data-broken-act="test" data-id="${escapeHtml(ch.id)}" data-pid="${escapeHtml(ch.playlist_id)}">🩺 Test</button>
-                  <button class="card-btn del-btn" data-broken-act="delete" data-id="${escapeHtml(ch.id)}" data-pid="${escapeHtml(ch.playlist_id)}">🗑️ Delete</button>
-                </div>
-              </td>
-            </tr>
-          `
-            )
-            .join('')}
-        </tbody>
-      </table>
-    `;
-
-    // Safe event delegation for Broken Channels rows
-    wrap.querySelectorAll('[data-broken-act]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const act = btn.getAttribute('data-broken-act');
-        const cid = btn.getAttribute('data-id');
-        const pid = btn.getAttribute('data-pid');
-        const chObj = broken.find((b) => b.id === cid);
-
-        if (act === 'source' && chObj) {
-          openSingleSourceFinderModal(chObj.name, chObj.id, chObj.name);
-        } else if (act === 'edit') {
-          closeModal('brokenChannelsModal');
-          openEditChannelModal(cid, false);
-        } else if (act === 'test') {
-          await recheckSingleBroken(pid, cid);
-        } else if (act === 'delete') {
-          await deleteBrokenChannel(pid, cid);
-        }
+  function confirmDialog(opts) {
+    return new Promise((resolve) => {
+      let result = false;
+      openDialog({
+        title: opts.title || 'Confirm',
+        subtitle: opts.subtitle,
+        body: `<p class="body-text">${esc(opts.message || '')}</p>`,
+        submitLabel: opts.confirmLabel || 'Delete',
+        danger: true,
+        onSubmit: async () => { result = true; return false; }
       });
+      dialogSubmit = async () => { result = true; return false; };
+      modal.addEventListener('close', () => resolve(result), { once: true });
     });
-  } catch (err) {
-    wrap.innerHTML = `<div style="padding:20px;color:#fca5a5;">❌ ${escapeHtml(err.message)}</div>`;
-  }
-}
-
-async function recheckSingleBroken(playlistId, channelId) {
-  try {
-    showToast('🩺 Re-testing channel...');
-    await api(`/api/playlists/${playlistId}/channels/check-streams`, {
-      method: 'POST',
-      body: JSON.stringify({ ids: [channelId] }),
-    });
-    await loadPlaylists(state.currentPlaylistId);
-    await refreshBrokenChannelsModal();
-  } catch (err) {
-    showToast(`❌ ${err.message}`);
-  }
-}
-
-async function deleteBrokenChannel(playlistId, channelId) {
-  try {
-    await api(`/api/playlists/${playlistId}/channels/bulk-delete`, {
-      method: 'POST',
-      body: JSON.stringify({ ids: [channelId] }),
-    });
-    showToast('🗑️ Deleted non-working channel');
-    await loadPlaylists(state.currentPlaylistId);
-    await refreshBrokenChannelsModal();
-  } catch (err) {
-    showToast(`❌ ${err.message}`);
-  }
-}
-
-// ---------------------------------------------------------------------------
-// 3. Per-Channel Upload Check Table Renderer
-// ---------------------------------------------------------------------------
-
-function renderUploadVerificationTable(channels, containerId) {
-  const wrap = document.getElementById(containerId);
-  wrap.classList.remove('hidden');
-
-  if (!channels || channels.length === 0) {
-    wrap.innerHTML = `<div style="padding:14px;color:#94a3b8;">No channels to preview.</div>`;
-    return;
   }
 
-  wrap.innerHTML = `
-    <table class="channels-table">
-      <thead>
-        <tr>
-          <th>Channel Name</th>
-          <th>Category</th>
-          <th>Stream URL</th>
-          <th>Duplicate Detection</th>
-          <th>Live Stream Check</th>
-        </tr>
-      </thead>
-      <tbody>
-        ${channels
-          .slice(0, 150)
-          .map((ch) => {
-            let dupBadge = `<span class="badge badge-emerald">✓ Unique</span>`;
-            if (ch.dup_playlist) {
-              dupBadge = `<span class="badge badge-amber">⚠️ Already in Current Playlist</span>`;
-            } else if (ch.dup_internal) {
-              dupBadge = `<span class="badge badge-violet">⚠️ Duplicate in Upload List</span>`;
-            }
+  let panelSubmit = null;
 
-            let statusBadge = `<small style="color:#64748b;">Not probed yet</small>`;
-            if (ch.status === 'online') {
-              statusBadge = `<span class="status-dot status-online">● Online (${ch.latency_ms}ms)</span>`;
-            } else if (ch.status === 'offline' || ch.status === 'warning') {
-              statusBadge = `<span class="status-dot status-offline">● Offline ${escapeHtml(ch.error || '')}</span>`;
-            }
-
-            return `
-              <tr>
-                <td><strong>${escapeHtml(ch.name)}</strong></td>
-                <td><span class="ch-cat-pill">${escapeHtml(ch.category || 'Uncategorized')}</span></td>
-                <td><div class="ch-url-preview" style="max-width:210px;">${escapeHtml(ch.url)}</div></td>
-                <td>${dupBadge}</td>
-                <td>${statusBadge}</td>
-              </tr>
-            `;
-          })
-          .join('')}
-      </tbody>
-    </table>
-  `;
-}
-
-async function probeCandidateBatch(channels, containerId) {
-  if (!channels || channels.length === 0) return;
-  try {
-    showToast(`🩺 Checking ${Math.min(channels.length, 200)} channel streams concurrently...`);
-    const res = await api('/api/streams/probe-batch', {
-      method: 'POST',
-      body: JSON.stringify({ channels: channels.slice(0, 200) }),
-    });
-    const results = res.results || [];
-    let online = 0;
-    for (let i = 0; i < results.length; i++) {
-      if (channels[i]) {
-        channels[i].status = results[i].status;
-        channels[i].latency_ms = results[i].latency_ms;
-        channels[i].error = results[i].error;
-        if (results[i].status === 'online') online++;
-      }
-    }
-    renderUploadVerificationTable(channels, containerId);
-    showToast(`🩺 Upload check complete: ${online}/${results.length} streams online!`);
-  } catch (err) {
-    showToast(`❌ ${err.message}`);
+  function closePanel() {
+    panelSubmit = null;
+    if (sidePanel.open) sidePanel.close();
+    sidePanel.innerHTML = '';
   }
-}
 
-// ---------------------------------------------------------------------------
-// Channel Add / Edit / Auto Logo Finder
-// ---------------------------------------------------------------------------
-
-function openAddChannelModal() {
-  document.getElementById('channelModalTitle').textContent = '＋ Add New Channel';
-  document.getElementById('chId').value = '';
-  document.getElementById('chName').value = '';
-  document.getElementById('chCategory').value =
-    state.selectedCategory !== 'ALL' ? state.selectedCategory : 'Entertainment';
-  document.getElementById('chUrl').value = '';
-  document.getElementById('chLogo').value = '';
-  document.getElementById('chTvgId').value = '';
-  document.getElementById('chTvgName').value = '';
-  document.getElementById('chNumber').value = state.channels.length + 1;
-  document.getElementById('chUserAgent').value = '';
-  document.getElementById('chReferrer').value = '';
-  document.getElementById('chLogoPreview').src = makeFallbackLogo('New');
-  document.getElementById('modalLogoCandidates').innerHTML = '';
-  document.getElementById('modalSourceCandidatesBox').classList.add('hidden');
-  const backupsPanel = document.getElementById('channelBackupsPanel');
-  if (backupsPanel) backupsPanel.classList.add('hidden');
-  openModal('channelModal');
-}
-
-async function openEditChannelModal(channelId, autoTriggerLogoSearch = false) {
-  const ch = state.channels.find((c) => c.id === channelId);
-  if (!ch) return;
-
-  document.getElementById('channelModalTitle').textContent = `✏️ Edit Channel — ${ch.name}`;
-  document.getElementById('chId').value = ch.id;
-  document.getElementById('chName').value = ch.name;
-  document.getElementById('chCategory').value = ch.category || 'Uncategorized';
-  document.getElementById('chUrl').value = ch.url || '';
-  document.getElementById('chLogo').value = ch.logo || '';
-  document.getElementById('chTvgId').value = ch.tvg_id || '';
-  document.getElementById('chTvgName').value = ch.tvg_name || ch.name;
-  document.getElementById('chNumber').value = ch.chno || '';
-  document.getElementById('chUserAgent').value = ch.user_agent || '';
-  document.getElementById('chReferrer').value = ch.referrer || '';
-  document.getElementById('chLogoPreview').src = ch.logo || makeFallbackLogo(ch.name);
-  document.getElementById('modalLogoCandidates').innerHTML = '';
-  document.getElementById('modalSourceCandidatesBox').classList.add('hidden');
-
-  const backupsPanel = document.getElementById('channelBackupsPanel');
-  if (backupsPanel) backupsPanel.classList.remove('hidden');
-
-  openModal('channelModal');
-  loadChannelBackupSources(ch.id);
-  if (autoTriggerLogoSearch) {
-    await searchLogosInModal();
-  }
-}
-
-async function loadChannelBackupSources(channelId) {
-  const listEl = document.getElementById('channelBackupsList');
-  if (!listEl) return;
-  listEl.innerHTML = `<div style="color:#94a3b8; font-size:0.85rem; padding:8px 0;">⏳ Loading backup sources...</div>`;
-
-  try {
-    const data = await api(`/api/channels/${encodeURIComponent(channelId)}/sources`);
-    const sources = data.sources || [];
-    if (sources.length === 0) {
-      listEl.innerHTML = `
-        <div style="color:#64748b; font-size:0.85rem; padding:8px 0;">
-          No backup sources stored yet. Click <strong>⚡ Auto-Find 3-4 Backups</strong> to find alternative live streams or add a custom URL below.
+  function openPanel(opts) {
+    sidePanel.innerHTML = `
+      <form novalidate>
+        <div class="dialog-head">
+          <div>
+            <h2 id="panel-title">${esc(opts.title)}</h2>
+            ${opts.subtitle ? `<p class="dialog-sub">${esc(opts.subtitle)}</p>` : ''}
+          </div>
+          <button type="button" class="icon-btn" data-close aria-label="Close">${ICONS.x}</button>
         </div>
-      `;
+        <div class="dialog-body">
+          <div class="alert alert-error dialog-error" hidden></div>
+          ${opts.body || ''}
+        </div>
+        <div class="drawer-foot">
+          <button type="button" class="btn" data-close>Cancel</button>
+          <button type="submit" class="btn btn-primary">${esc(opts.submitLabel || 'Save changes')}</button>
+        </div>
+      </form>`;
+    const form = $('form', sidePanel);
+    const errorBox = $('.dialog-error', sidePanel);
+    $$('[data-close]', sidePanel).forEach((button) => button.addEventListener('click', closePanel));
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const submit = $('button[type="submit"]', sidePanel);
+      errorBox.hidden = true;
+      busy(submit, true, 'Saving');
+      try {
+        const keepOpen = panelSubmit ? await panelSubmit(form) : false;
+        if (!keepOpen) closePanel();
+      } catch (error) {
+        errorBox.textContent = error.message || 'Something went wrong.';
+        errorBox.hidden = false;
+      } finally {
+        if (!sidePanel.open) return;
+        busy(submit, false);
+      }
+    });
+    panelSubmit = opts.onSubmit || null;
+    sidePanel.addEventListener('close', () => { panelSubmit = null; }, { once: true });
+    sidePanel.showModal();
+    const first = $('input:not([type="hidden"]):not([type="checkbox"]), textarea, select', sidePanel);
+    if (first) first.focus();
+  }
+
+  let popoverAnchor = null;
+
+  function closePopover() {
+    popover.hidden = true;
+    popover.innerHTML = '';
+    popoverAnchor = null;
+  }
+
+  function openRowMenu(anchor, items) {
+    closePopover();
+    for (const item of items) {
+      if (!item || item === 'sep') {
+        popover.appendChild(document.createElement('hr'));
+        continue;
+      }
+      const button = document.createElement('button');
+      button.type = 'button';
+      if (item.danger) button.className = 'danger';
+      if (item.icon) button.innerHTML = item.icon + '<span>' + esc(item.label) + '</span>';
+      else button.textContent = item.label;
+      button.addEventListener('click', () => { closePopover(); item.onSelect(); });
+      popover.appendChild(button);
+    }
+    popover.hidden = false;
+    popover.style.top = '0px';
+    popover.style.left = '0px';
+    popoverAnchor = anchor;
+    const rect = anchor.getBoundingClientRect();
+    const size = popover.getBoundingClientRect();
+    let top = rect.bottom + 4;
+    let left = rect.right - size.width;
+    if (top + size.height > window.innerHeight - 8) top = Math.max(8, rect.top - size.height - 4);
+    left = Math.max(8, Math.min(left, window.innerWidth - size.width - 8));
+    popover.style.top = top + 'px';
+    popover.style.left = left + 'px';
+    const first = popover.querySelector('button');
+    if (first) first.focus();
+  }
+
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape' || popover.hidden) return;
+    closePopover();
+    if (popoverAnchor) popoverAnchor.focus();
+  });
+
+  document.addEventListener('click', (event) => {
+    if (!event.target.closest('#popover') && !event.target.closest('[data-menu]')) closePopover();
+  });
+
+  // Broken channel logos fall back to a letter tile.
+  document.addEventListener('error', (event) => {
+    const image = event.target;
+    if (!image || image.tagName !== 'IMG' || !image.classList.contains('logo')) return;
+    const row = image.closest('tr');
+    const name = row ? row.querySelector('.channel-name') : null;
+    const tile = document.createElement('span');
+    tile.className = 'logo logo-letter';
+    tile.textContent = (name ? name.textContent : '?').trim().charAt(0) || '?';
+    image.replaceWith(tile);
+  }, true);
+  window.addEventListener('resize', closePopover);
+  window.addEventListener('scroll', closePopover, true);
+
+  // ---------------------------------------------------------------------
+  // Authentication
+  // ---------------------------------------------------------------------
+
+  function loginAlert(message, kind) {
+    const box = $('#login-alert');
+    if (!message) { box.hidden = true; return; }
+    box.className = 'alert alert-' + (kind || 'error');
+    box.textContent = message;
+    box.hidden = false;
+  }
+
+  function showLogin(message) {
+    $('#shell').hidden = true;
+    $('#login-view').hidden = false;
+    $('#login-code-step').hidden = true;
+    $('#login-email-step').hidden = false;
+    loginAlert(message || '');
+  }
+
+  async function showApp(user) {
+    state.user = user;
+    $('#login-view').hidden = true;
+    $('#shell').hidden = false;
+    $('#user-email').textContent = user.email;
+    $('#user-role').textContent = user.role;
+    if (!location.hash) location.hash = '#/playlists';
+    await route();
+  }
+
+  async function boot() {
+    bindChrome();
+    bindLogin();
+    let session = null;
+    try { session = await api('/api/session'); } catch (error) { session = { authenticated: false }; }
+    if (session && session.authenticated) {
+      await showApp(session.user);
+    } else {
+      showLogin();
+      loadAuthConfig();
+    }
+  }
+
+  function bindChrome() {
+    $('#collapse-btn').innerHTML = ICONS.panelLeft;
+    $('#menu-btn').innerHTML = ICONS.menu;
+    $('#sign-out').innerHTML = ICONS.logout;
+
+    const scrim = document.createElement('button');
+    scrim.type = 'button';
+    scrim.className = 'scrim';
+    scrim.hidden = true;
+    scrim.setAttribute('aria-label', 'Close navigation');
+    document.body.appendChild(scrim);
+
+    if (localStorage.getItem('zemy.sidebar') === 'collapsed') document.body.classList.add('sidebar-collapsed');
+    syncCollapseLabel();
+
+    const isNarrow = () => window.matchMedia('(max-width: 900px)').matches;
+    const openNav = () => {
+      document.body.classList.add('sidebar-open');
+      scrim.hidden = false;
+    };
+    const closeNav = () => {
+      document.body.classList.remove('sidebar-open');
+      scrim.hidden = true;
+    };
+
+    $('#collapse-btn').addEventListener('click', () => {
+      if (isNarrow()) { closeNav(); return; }
+      document.body.classList.toggle('sidebar-collapsed');
+      localStorage.setItem('zemy.sidebar', document.body.classList.contains('sidebar-collapsed') ? 'collapsed' : 'open');
+      syncCollapseLabel();
+    });
+    $('#menu-btn').addEventListener('click', openNav);
+    scrim.addEventListener('click', closeNav);
+    $$('.nav a').forEach((link) => link.addEventListener('click', closeNav));
+    window.addEventListener('keydown', (event) => { if (event.key === 'Escape') closeNav(); });
+  }
+
+  function syncCollapseLabel() {
+    const collapsed = document.body.classList.contains('sidebar-collapsed');
+    const button = $('#collapse-btn');
+    button.setAttribute('aria-label', collapsed ? 'Expand sidebar' : 'Collapse sidebar');
+    button.setAttribute('title', collapsed ? 'Expand sidebar' : 'Collapse sidebar');
+  }
+
+  async function loadAuthConfig() {
+    try {
+      const config = await api('/api/auth/config');
+      if (!config.enabled) {
+        loginAlert('Sign-in is not configured on this server. Set NEON_AUTH_BASE_URL and restart.', 'warn');
+      }
+    } catch (error) {
+      loginAlert(error.message);
+    }
+  }
+
+  let pendingEmail = '';
+
+  function bindLogin() {
+    $('#login-form').addEventListener('submit', async (event) => {
+      event.preventDefault();
+      loginAlert('');
+      const onCodeStep = !$('#login-code-step').hidden;
+      if (!onCodeStep) {
+        const email = $('#login-email').value.trim();
+        const button = $('#login-send');
+        busy(button, true, 'Sending');
+        try {
+          await api('/api/auth/otp/send', { method: 'POST', body: { email } });
+          pendingEmail = email;
+          $('#login-code-hint').textContent = 'Code sent to ' + email;
+          $('#login-email-step').hidden = true;
+          $('#login-code-step').hidden = false;
+          $('#login-code').focus();
+          loginAlert('Check your inbox for a sign-in code.', 'ok');
+        } catch (error) {
+          loginAlert(error.message);
+        } finally {
+          busy(button, false);
+        }
+        return;
+      }
+      const otp = $('#login-code').value.trim();
+      const button = $('#login-verify');
+      busy(button, true, 'Signing in');
+      try {
+        const result = await api('/api/auth/otp/verify', { method: 'POST', body: { email: pendingEmail, otp } });
+        const session = await api('/api/session', { method: 'POST', body: { token: result.token } });
+        await showApp(session.user);
+      } catch (error) {
+        loginAlert(error.message);
+      } finally {
+        busy(button, false);
+      }
+    });
+    $('#login-back').addEventListener('click', () => {
+      $('#login-code-step').hidden = true;
+      $('#login-email-step').hidden = false;
+      loginAlert('');
+    });
+    $('#sign-out').addEventListener('click', async () => {
+      try { await api('/api/logout', { method: 'POST' }); } catch (error) { /* session is gone either way */ }
+      state.user = null;
+      showLogin('You have signed out.');
+    });
+  }
+
+  // ---------------------------------------------------------------------
+  // Routing and shared page parts
+  // ---------------------------------------------------------------------
+
+  let routeSeq = 0;
+
+  async function route() {
+    if (!state.user) return;
+    closePopover();
+    const seq = ++routeSeq;
+    const parts = location.hash.replace(/^#\/?/, '').split('/');
+    state.page = parts[0] || 'playlists';
+    $$('.nav a').forEach((link) => link.classList.toggle('active', link.dataset.nav === state.page));
+    try {
+      if (state.page === 'playlists' && parts[1]) await renderPlaylist(parts[1], parts[2] || 'channels', seq);
+      else if (state.page === 'sources') await renderSources(seq);
+      else if (state.page === 'monitor') await renderMonitor(seq);
+      else if (state.page === 'settings') await renderSettings(seq);
+      else if (state.page === 'admin') await renderAdmin(seq);
+      else await renderPlaylists(seq);
+    } catch (error) {
+      if (seq !== routeSeq) return;
+      if (error.status === 401) return;
+      pageEl.innerHTML = errorPage(error.message);
+    }
+  }
+
+  window.addEventListener('hashchange', route);
+
+  function pageHead(title, subtitle, actions) {
+    return `
+      <div class="page-head">
+        <div>
+          <h1>${esc(title)}</h1>
+          ${subtitle ? `<p class="page-sub">${subtitle}</p>` : ''}
+        </div>
+        <div class="page-actions">${actions || ''}</div>
+      </div>`;
+  }
+
+  function errorPage(message) {
+    return `<div class="empty" style="margin-top:32px">
+      <h2>Could not load this page</h2>
+      <p>${esc(message || 'The server returned an error.')}</p>
+      <button class="btn" data-act="retry">Try again</button>
+    </div>`;
+  }
+
+  function loadingPage() {
+    return '<div class="loading-block"><span class="spinner" aria-label="Loading"></span></div>';
+  }
+
+  function emptyState(title, text, action, icon) {
+    return `<div class="empty">
+      ${icon ? `<div class="empty-icon">${icon}</div>` : ''}
+      <h2>${esc(title)}</h2>
+      <p>${esc(text)}</p>
+      ${action || ''}
+    </div>`;
+  }
+
+  function pagination(total, page, pageSize, act) {
+    const pages = Math.max(1, Math.ceil(total / pageSize));
+    const start = total === 0 ? 0 : (page - 1) * pageSize + 1;
+    const end = Math.min(total, page * pageSize);
+    return `<div class="pager">
+      <span>${fmtCount(start)}–${fmtCount(end)} of ${fmtCount(total)}</span>
+      <span class="pager-buttons">
+        <button class="btn btn-sm" data-act="${act}" data-page="${page - 1}" ${page <= 1 ? 'disabled' : ''} aria-label="Previous page">${ICONS.chevronLeft}</button>
+        <span class="pager-page">${page} / ${pages}</span>
+        <button class="btn btn-sm" data-act="${act}" data-page="${page + 1}" ${page >= pages ? 'disabled' : ''} aria-label="Next page">${ICONS.chevronRight}</button>
+      </span>
+    </div>`;
+  }
+
+  // ---------------------------------------------------------------------
+  // Playlists list
+  // ---------------------------------------------------------------------
+
+  const NEW_PLAYLIST_BUTTON = '<button class="btn btn-primary" data-act="new-playlist">' + ICONS.plus + 'New playlist</button>';
+
+  async function renderPlaylists(seq) {
+    pageEl.innerHTML = pageHead('Playlists', 'Manage channel lists and subscription links.', NEW_PLAYLIST_BUTTON) + loadingPage();
+    const data = await api('/api/playlists');
+    if (seq !== routeSeq) return;
+    state.playlists = data.items;
+    if (!data.items.length) {
+      pageEl.innerHTML = pageHead('Playlists', 'Manage channel lists and subscription links.', NEW_PLAYLIST_BUTTON) +
+        emptyState('No playlists yet', 'Create a playlist, then import an M3U file, a subscription URL or pasted channel lines.',
+          NEW_PLAYLIST_BUTTON, ICONS.tv);
       return;
     }
+    const rows = data.items.map((item) => `
+      <tr>
+        <td>
+          <a class="row-link" href="#/playlists/${esc(item.id)}">${esc(item.name)}</a>
+          ${item.description ? `<span class="cell-sub truncate">${esc(item.description)}</span>` : ''}
+        </td>
+        <td class="num">${fmtCount(item.channel_count)}</td>
+        <td class="num col-hide-sm">${fmtCount(item.enabled_count)}</td>
+        <td class="col-hide-sm">${item.epg_url ? 'Set' : '<span class="cell-muted">None</span>'}</td>
+        <td class="cell-muted col-hide-md">${fmtShortDate(item.updated_at)}</td>
+        <td class="actions"><button class="icon-btn" data-menu="playlist" data-id="${esc(item.id)}" aria-label="Playlist actions">${ICONS.dots}</button></td>
+      </tr>`).join('');
+    pageEl.innerHTML = pageHead('Playlists', 'Manage channel lists and subscription links.', NEW_PLAYLIST_BUTTON) + `
+      <div class="panel">
+        <div class="table-wrap"><table>
+          <thead><tr><th>Name</th><th class="num">Channels</th><th class="num col-hide-sm">Enabled</th>
+            <th class="col-hide-sm">EPG</th><th class="col-hide-md">Updated</th><th class="actions"></th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table></div>
+      </div>`;
+  }
 
-    listEl.innerHTML = `
-      <div style="display:flex; flex-direction:column; gap:8px; margin-top:6px;">
-        ${sources.map((s, idx) => {
-          const isPrimary = (s.url === data.primary_url) || (s.priority === 1);
-          const statusDot = s.status === 'online'
-            ? `<span class="status-dot status-online" style="font-size:0.75rem;">● Online ${s.latency_ms ? s.latency_ms + 'ms' : ''}</span>`
-            : s.status === 'offline'
-            ? `<span class="status-dot status-offline" style="font-size:0.75rem;">● Offline</span>`
-            : `<span class="status-dot" style="font-size:0.75rem; color:#94a3b8;">● Unchecked</span>`;
+  function openPlaylistDialog(playlist) {
+    openDialog({
+      title: playlist ? 'Playlist settings' : 'New playlist',
+      submitLabel: playlist ? 'Save changes' : 'Create playlist',
+      body: `
+        <div class="field"><label for="pl-name">Name</label>
+          <input id="pl-name" name="name" required maxlength="120" value="${esc(playlist ? playlist.name : '')}" placeholder="Main playlist"></div>
+        <div class="field"><label for="pl-desc">Description <span class="label-note">(optional)</span></label>
+          <input id="pl-desc" name="description" maxlength="500" value="${esc(playlist ? playlist.description : '')}"></div>
+        <div class="field"><label for="pl-epg">EPG URL <span class="label-note">(optional)</span></label>
+          <input id="pl-epg" name="epg_url" type="url" maxlength="2000" value="${esc(playlist ? playlist.epg_url : '')}" placeholder="https://example.com/guide.xml">
+          <p class="hint">Written to the playlist header for IPTV players.</p></div>`,
+      onSubmit: async (form) => {
+        const body = {
+          name: form.elements.name.value.trim(),
+          description: form.elements.description.value.trim(),
+          epg_url: form.elements.epg_url.value.trim()
+        };
+        if (!body.name) throw new Error('Enter a playlist name.');
+        if (playlist) {
+          await api('/api/playlists/' + encodeURIComponent(playlist.id), { method: 'PATCH', body });
+          toast('Playlist updated.');
+          if (state.detail && state.detail.playlist.id === playlist.id) { await loadDetail(playlist.id); drawDetail(); }
+          else await route();
+        } else {
+          const created = await api('/api/playlists', { method: 'POST', body });
+          toast('Playlist created.');
+          location.hash = '#/playlists/' + created.playlist.id;
+        }
+      }
+    });
+  }
 
-          const priorityBadge = isPrimary
-            ? `<span class="badge badge-success" style="font-size:0.7rem;">⭐ Active Primary</span>`
-            : `<span class="badge badge-indigo" style="font-size:0.7rem;">Backup #${idx + 1}</span>`;
+  async function deletePlaylist(playlist) {
+    const ok = await confirmDialog({
+      title: 'Delete playlist',
+      message: 'Delete "' + playlist.name + '" and all of its channels? This cannot be undone.',
+      confirmLabel: 'Delete playlist'
+    });
+    if (!ok) return;
+    await api('/api/playlists/' + encodeURIComponent(playlist.id), { method: 'DELETE' });
+    toast('Playlist deleted.');
+    if (state.detail && state.detail.playlist.id === playlist.id) location.hash = '#/playlists';
+    else await route();
+  }
 
-          return `
-            <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; background:rgba(15,23,42,0.6); padding:8px 12px; border-radius:8px; border:1px solid rgba(255,255,255,0.06);">
-              <div style="flex:1; min-width:0;">
-                <div style="display:flex; align-items:center; gap:8px; margin-bottom:4px;">
-                  ${priorityBadge}
-                  <strong style="font-size:0.82rem; color:#f1f5f9;">${escapeHtml(s.source_name || 'Backup Stream')}</strong>
-                  ${statusDot}
-                </div>
-                <div style="font-size:0.75rem; color:#94a3b8; font-family:monospace; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="${escapeHtml(s.url)}">
-                  ${escapeHtml(s.url)}
-                </div>
-              </div>
-              <div style="display:flex; align-items:center; gap:6px; flex-shrink:0;">
-                <button type="button" class="card-btn play-btn" data-backup-act="play" data-src-url="${escapeHtml(s.url)}" style="padding:3px 8px; font-size:0.75rem;">▶ Play</button>
-                ${!isPrimary ? `<button type="button" class="card-btn" data-backup-act="promote" data-src-id="${escapeHtml(s.id)}" style="padding:3px 8px; font-size:0.75rem; color:#38bdf8; border-color:rgba(56,189,248,0.4);" title="Make this the active stream URL in your playlist">⭐ Make Primary</button>` : ''}
-                <button type="button" class="card-btn del-btn" data-backup-act="delete" data-src-id="${escapeHtml(s.id)}" style="padding:3px 8px; font-size:0.75rem;" title="Delete backup source">🗑️</button>
-              </div>
-            </div>
-          `;
-        }).join('')}
+  async function duplicatePlaylist(playlist) {
+    const result = await api('/api/playlists/' + encodeURIComponent(playlist.id) + '/duplicate', { method: 'POST' });
+    toast('Playlist duplicated.');
+    location.hash = '#/playlists/' + result.playlist.id;
+  }
+
+  async function rotateShare(playlist) {
+    const ok = await confirmDialog({
+      title: 'Rotate subscription link',
+      message: 'The current subscription URL stops working immediately. Players must use the new link.',
+      confirmLabel: 'Rotate link'
+    });
+    if (!ok) return;
+    await api('/api/playlists/' + encodeURIComponent(playlist.id) + '/share/rotate', { method: 'POST' });
+    toast('A new subscription link was generated.');
+    if (state.detail && state.detail.playlist.id === playlist.id) { await loadDetail(playlist.id); drawDetail(); }
+    else await route();
+  }
+
+  function openPlaylistMenu(playlist) {
+    return [
+      { label: 'Copy subscription URL', icon: ICONS.copy, onSelect: async () => {
+        const ok = await async_copy(playlist.share_url);
+        toast(ok ? 'Subscription URL copied.' : 'Copy failed. Select the URL and copy it manually.', ok ? '' : 'error');
+      } },
+      { label: 'Download M3U', icon: ICONS.download, onSelect: () => {
+        window.location.href = '/api/playlists/' + encodeURIComponent(playlist.id) + '/export.m3u';
+      } },
+      { label: 'Duplicate playlist', icon: ICONS.copy, onSelect: () => duplicatePlaylist(playlist).catch((error) => toast(error.message, 'error')) },
+      { label: 'Rotate subscription link', icon: ICONS.refresh, onSelect: () => rotateShare(playlist).catch((error) => toast(error.message, 'error')) },
+      { label: 'Playlist settings', icon: ICONS.edit, onSelect: () => { location.hash = '#/playlists/' + playlist.id + '/settings'; } },
+      'sep',
+      { label: 'Delete playlist', icon: ICONS.trash, danger: true, onSelect: () => deletePlaylist(playlist).catch((error) => toast(error.message, 'error')) }
+    ];
+  }
+
+  // ---------------------------------------------------------------------
+  // Playlist detail
+  // ---------------------------------------------------------------------
+
+  async function renderPlaylist(id, tab, seq) {
+    const knownTab = ['channels', 'categories', 'settings'].includes(tab) ? tab : 'channels';
+    state.detail = {
+      playlist: null,
+      channels: { items: [], total: 0 },
+      categories: [],
+      tab: knownTab,
+      filters: { q: '', category: '', status: '', sort: 'name', page: 1 },
+      selected: new Set()
+    };
+    pageEl.innerHTML = loadingPage();
+    await loadDetail(id);
+    if (seq !== routeSeq) return;
+    if (!state.detail.playlist) return;
+    drawDetail();
+  }
+
+  async function loadDetail(id) {
+    const [playlistData, categoryData] = await Promise.all([
+      api('/api/playlists/' + encodeURIComponent(id)),
+      api('/api/playlists/' + encodeURIComponent(id) + '/categories')
+    ]);
+    state.detail.playlist = playlistData.playlist;
+    state.detail.categories = categoryData.items || [];
+    await loadChannels();
+    pageEl.setAttribute('data-playlist', playlistData.playlist.name);
+  }
+
+  async function loadChannels() {
+    if (!state.detail || !state.detail.playlist) return;
+    const filters = state.detail.filters;
+    const params = new URLSearchParams({
+      limit: '50', offset: String((filters.page - 1) * 50), sort: filters.sort
+    });
+    if (filters.q) params.set('q', filters.q);
+    if (filters.category) params.set('category', filters.category);
+    if (filters.status) params.set('status', filters.status);
+    const data = await api('/api/playlists/' + encodeURIComponent(state.detail.playlist.id) + '/channels?' + params.toString());
+    if (!data.items.length && data.total > 0 && filters.page > 1) {
+      filters.page -= 1;
+      return loadChannels();
+    }
+    state.detail.channels = data;
+    state.detail.selected.clear();
+    if (state.detail.tab === 'channels') drawChannelRows();
+  }
+
+  function drawDetail() {
+    const playlist = state.detail.playlist;
+    const tab = state.detail.tab;
+    const categories = state.detail.categories.length;
+    const sub = `${plural(playlist.channel_count, 'channel')} · ${plural(categories, 'category', 'categories')} · ${fmtCount(playlist.enabled_count)} enabled · Updated ${fmtAgo(playlist.updated_at)}`;
+    const actions = `
+      <button class="btn" data-act="playlist-menu" data-id="${esc(playlist.id)}" aria-label="Playlist actions">${ICONS.dots}Actions</button>
+      <button class="btn btn-primary" data-act="import" data-id="${esc(playlist.id)}">${ICONS.upload}Import</button>
+      <button class="btn" data-act="new-channel" data-id="${esc(playlist.id)}">${ICONS.plus}Add channel</button>`;
+    const body = tab === 'categories' ? categoriesTab() : tab === 'settings' ? settingsTab() : channelsTab();
+    pageEl.innerHTML = `
+      <nav class="breadcrumb" aria-label="Breadcrumb">
+        <a href="#/playlists">Playlists</a>${ICONS.chevronRightSmall}<span>${esc(playlist.name)}</span>
+      </nav>
+      ${pageHead(playlist.name, sub, actions)}
+      <div class="tabs" role="tablist">
+        <button class="tab ${tab === 'channels' ? 'active' : ''}" role="tab" aria-selected="${tab === 'channels'}" data-act="tab" data-tab="channels">Channels</button>
+        <button class="tab ${tab === 'categories' ? 'active' : ''}" role="tab" aria-selected="${tab === 'categories'}" data-act="tab" data-tab="categories">Categories</button>
+        <button class="tab ${tab === 'settings' ? 'active' : ''}" role="tab" aria-selected="${tab === 'settings'}" data-act="tab" data-tab="settings">Playlist settings</button>
       </div>
-    `;
+      ${body}`;
+    if (tab === 'channels') {
+      drawChannelRows();
+      bindChannelControls();
+    } else if (tab === 'settings') {
+      bindSettingsForm();
+    }
+  }
 
-    listEl.querySelectorAll('[data-backup-act]').forEach(btn => {
-      btn.addEventListener('click', async () => {
-        const act = btn.getAttribute('data-backup-act');
-        const srcId = btn.getAttribute('data-src-id');
-        const srcUrl = btn.getAttribute('data-src-url');
-        if (act === 'play') {
-          playStreamUrl('Backup Stream', srcUrl);
-        } else if (act === 'promote') {
-          await promoteBackupSource(channelId, srcId);
-        } else if (act === 'delete') {
-          await deleteBackupSource(channelId, srcId);
-        }
+  function channelsTab() {
+    const filters = state.detail.filters;
+    const categoryOptions = state.detail.categories.map((category) =>
+      `<option value="${esc(category.name)}" ${filters.category === category.name ? 'selected' : ''}>${esc(category.name)} (${category.count})</option>`).join('');
+    return `
+      <div id="job-region"></div>
+      <div class="toolbar">
+        <div class="search">${ICONS.search}
+          <input id="channel-search" type="search" placeholder="Search channels" value="${esc(filters.q)}" aria-label="Search channels">
+        </div>
+        <select data-pl-filter="category" aria-label="Filter by category">
+          <option value="">All categories</option>${categoryOptions}
+        </select>
+        <select data-pl-filter="status" aria-label="Filter by status">
+          <option value="">Any status</option>
+          <option value="online" ${filters.status === 'online' ? 'selected' : ''}>Online</option>
+          <option value="offline" ${filters.status === 'offline' ? 'selected' : ''}>Offline</option>
+          <option value="unknown" ${filters.status === 'unknown' ? 'selected' : ''}>Not checked</option>
+          <option value="warning" ${filters.status === 'warning' ? 'selected' : ''}>Expiring</option>
+        </select>
+        <select data-pl-filter="sort" aria-label="Sort channels">
+          <option value="name" ${filters.sort === 'name' ? 'selected' : ''}>Name</option>
+          <option value="category" ${filters.sort === 'category' ? 'selected' : ''}>Category</option>
+          <option value="status" ${filters.sort === 'status' ? 'selected' : ''}>Status</option>
+          <option value="latency" ${filters.sort === 'latency' ? 'selected' : ''}>Latency</option>
+          <option value="updated" ${filters.sort === 'updated' ? 'selected' : ''}>Recently checked</option>
+        </select>
+        <span class="spacer"></span>
+        <button class="btn" data-act="check-playlist" data-id="${esc(state.detail.playlist.id)}">${ICONS.refresh}Check streams</button>
+      </div>
+      <div class="bulkbar" id="bulkbar" hidden>
+        <span class="count" id="bulk-count">0 selected</span>
+        <button class="btn btn-sm" data-act="bulk-check">Check</button>
+        <button class="btn btn-sm" data-act="bulk-enable">Enable</button>
+        <button class="btn btn-sm" data-act="bulk-disable">Disable</button>
+        <button class="btn btn-sm btn-danger" data-act="bulk-delete">Delete</button>
+        <span class="spacer"></span>
+        <button class="btn btn-sm btn-ghost" data-act="bulk-clear">Clear</button>
+      </div>
+      <div class="panel">
+        <div class="table-wrap">
+          <table class="channels-table">
+            <thead><tr>
+              <th class="check"><input type="checkbox" id="check-all" aria-label="Select all channels on this page"></th>
+              <th>Channel</th><th class="col-hide-sm">Category</th><th>Status</th>
+              <th class="num col-hide-md">Latency</th><th class="col-hide-md">Checked</th><th class="actions"></th>
+            </tr></thead>
+            <tbody id="channel-body"></tbody>
+          </table>
+        </div>
+      </div>
+      <div id="channel-pager"></div>`;
+  }
+
+  function bindChannelControls() {
+    const search = $('#channel-search');
+    if (search) {
+      const onSearch = debounce(() => {
+        state.detail.filters.q = search.value.trim();
+        state.detail.filters.page = 1;
+        loadChannels().catch((error) => toast(error.message, 'error'));
+      }, 280);
+      search.addEventListener('input', onSearch);
+    }
+    $$('[data-pl-filter]').forEach((select) => {
+      select.addEventListener('change', () => {
+        state.detail.filters[select.dataset.plFilter] = select.value;
+        state.detail.filters.page = 1;
+        loadChannels().catch((error) => toast(error.message, 'error'));
       });
     });
-  } catch (err) {
-    listEl.innerHTML = `<div style="color:#f87171; font-size:0.82rem;">Failed to load backup sources: ${escapeHtml(err.message)}</div>`;
-  }
-}
-
-async function promoteBackupSource(channelId, sourceId) {
-  try {
-    const res = await api(`/api/channels/${encodeURIComponent(channelId)}/promote-source`, {
-      method: 'POST',
-      body: JSON.stringify({ source_id: sourceId }),
-    });
-    showToast('⭐ Promoted backup to primary stream URL!');
-    if (res.new_primary_url) {
-      document.getElementById('chUrl').value = res.new_primary_url;
-    }
-    await loadChannelBackupSources(channelId);
-    await loadPlaylists(state.currentPlaylistId);
-  } catch (err) {
-    showToast(`❌ ${err.message}`);
-  }
-}
-
-async function deleteBackupSource(channelId, sourceId) {
-  try {
-    await api(`/api/channels/${encodeURIComponent(channelId)}/delete-source`, {
-      method: 'POST',
-      body: JSON.stringify({ source_id: sourceId }),
-    });
-    showToast('🗑️ Backup source deleted');
-    await loadChannelBackupSources(channelId);
-    await loadPlaylists(state.currentPlaylistId);
-  } catch (err) {
-    showToast(`❌ ${err.message}`);
-  }
-}
-
-async function searchLogosInModal() {
-  const name = document.getElementById('chName').value.trim();
-  const tvgId = document.getElementById('chTvgId').value.trim();
-  if (!name && !tvgId) {
-    showToast('Enter a Channel Name first to search logos');
-    return;
   }
 
-  const row = document.getElementById('modalLogoCandidates');
-  row.innerHTML = `<span style="font-size:0.76rem;color:#a5b4fc;">Searching logo database...</span>`;
-
-  try {
-    const data = await api(
-      `/api/logos/search?q=${encodeURIComponent(name)}&tvg_id=${encodeURIComponent(tvgId)}`
-    );
-    const cands = data.candidates || [];
-
-    if (cands.length === 0) {
-      row.innerHTML = `<span style="font-size:0.78rem;color:#94a3b8;padding:4px 0;">No direct logos matched in catalog. You can paste an image URL directly into the Logo field.</span>`;
-      showToast('⚠️ No matching logos found in catalog');
+  function drawChannelRows() {
+    if (!state.detail) return;
+    const body = $('#channel-body');
+    const pager = $('#channel-pager');
+    if (!body || !pager) return;
+    const { items } = state.detail.channels;
+    if (!items.length) {
+      const filtered = state.detail.filters.q || state.detail.filters.category || state.detail.filters.status;
+      body.innerHTML = `<tr><td colspan="7" class="cell-muted" style="padding:36px 16px;text-align:center">
+        ${filtered ? 'No channels match these filters.' : 'This playlist has no channels yet. Use Import or Add channel.'}
+      </td></tr>`;
+      pager.innerHTML = '';
+      syncSelection();
       return;
     }
+    body.innerHTML = items.map((channel) => {
+      const logo = safeUrl(channel.logo);
+      const selected = state.detail.selected.has(channel.id);
+      return `<tr class="${selected ? 'selected' : ''}">
+        <td class="check"><input type="checkbox" data-select="${esc(channel.id)}" ${selected ? 'checked' : ''} aria-label="Select ${esc(channel.name)}"></td>
+        <td>
+          <div class="channel-cell">
+            ${logo
+              ? `<img class="logo" src="${logo}" alt="" loading="lazy" referrerpolicy="no-referrer">`
+              : `<span class="logo logo-letter" aria-hidden="true">${esc((channel.name || '?').trim().charAt(0))}</span>`}
+            <span class="channel-body">
+              <a class="channel-name" href="#/playlists/${esc(channel.playlist_id)}" data-act="edit-channel" data-id="${esc(channel.id)}">${esc(channel.name)}</a>
+              <span class="cell-sub">${esc(channel.tvg_id || (channel.chno ? 'No. ' + channel.chno : 'No EPG ID'))}${channel.enabled ? '' : ' · Disabled'}</span>
+            </span>
+          </div>
+        </td>
+        <td class="cell-muted col-hide-sm">${esc(channel.category || 'Uncategorized')}</td>
+        <td>${statusInfo(channel.status, channel.status_note, channel.last_checked_at)}${channel.status === 'offline' && channel.last_error ? `<span class="cell-sub">${esc(channel.last_error)}</span>` : ''}</td>
+        <td class="num col-hide-md">${fmtMs(channel.latency_ms)}</td>
+        <td class="cell-muted col-hide-md">${channel.last_checked_at ? fmtAgo(channel.last_checked_at) : '—'}</td>
+        <td class="actions"><button class="icon-btn" data-menu="channel" data-id="${esc(channel.id)}" aria-label="Channel actions">${ICONS.dots}</button></td>
+      </tr>`;
+    }).join('');
+    pager.innerHTML = pagination(state.detail.channels.total, state.detail.filters.page, 50, 'pl-page')
+      + (state.detail.channels.truncated ? '<p class="hint" style="padding:8px 2px">Showing the first 10,000 matching channels.</p>' : '');
+    syncSelection();
+  }
 
-    if (cands.length > 0) {
-      document.getElementById('chLogo').value = cands[0].url;
-      document.getElementById('chLogoPreview').src = cands[0].url;
-      if (!document.getElementById('chTvgId').value && cands[0].id) {
-        document.getElementById('chTvgId').value = cands[0].id;
+  function syncSelection() {
+    const bar = $('#bulkbar');
+    const countEl = $('#bulk-count');
+    if (!bar || !state.detail) return;
+    const count = state.detail.selected.size;
+    bar.hidden = count === 0;
+    if (countEl) countEl.textContent = count + ' selected';
+    const boxes = $$('#channel-body input[data-select]');
+    const all = $('#check-all');
+    if (all) {
+      const checkedOnPage = boxes.filter((box) => box.checked).length;
+      all.checked = boxes.length > 0 && checkedOnPage === boxes.length;
+      all.indeterminate = checkedOnPage > 0 && checkedOnPage < boxes.length;
+    }
+  }
+
+  function toggleRowSelection(id, checked) {
+    if (!state.detail) return;
+    if (checked) state.detail.selected.add(id);
+    else state.detail.selected.delete(id);
+    const row = $('#channel-body input[data-select="' + CSS.escape(id) + '"]');
+    if (row) row.closest('tr').classList.toggle('selected', checked);
+    syncSelection();
+  }
+
+  async function runBulk(action, button) {
+    const ids = Array.from(state.detail.selected);
+    if (!ids.length) return;
+    if (action === 'delete') {
+      const ok = await confirmDialog({
+        title: 'Delete channels',
+        message: 'Delete ' + ids.length + ' selected channel' + (ids.length === 1 ? '' : 's') + '? This cannot be undone.',
+        confirmLabel: 'Delete channels'
+      });
+      if (!ok) return;
+    }
+    if (action === 'check') {
+      const result = await api('/api/channels/bulk', { method: 'POST', body: { ids, action } });
+      const region = $('#job-region');
+      if (region) region.innerHTML = '<div class="job-line"><span class="spinner"></span><span id="job-text">Checking channels…</span></div>';
+      const job = await pollJob(result.job_id, (update) => {
+        const text = $('#job-text');
+        if (text) text.textContent = `Checking ${update.done} of ${update.total} · ${update.online} online · ${update.offline} offline`;
+      });
+      if (region) region.innerHTML = '';
+      toast(`Check finished: ${job.online} online, ${job.offline} offline, ${job.unknown} unknown.`);
+    } else {
+      if (button) busy(button, true, 'Working');
+      try {
+        const result = await api('/api/channels/bulk', { method: 'POST', body: { ids, action } });
+        if (action === 'delete') toast(plural(result.affected, 'channel') + ' deleted.');
+        else toast(plural(result.affected, 'channel') + ' ' + (action === 'enable' ? 'enabled' : 'disabled') + '.');
+      } finally {
+        if (button) busy(button, false);
       }
     }
+    await loadDetail(state.detail.playlist.id);
+    drawDetail();
+  }
 
-    row.innerHTML = cands
-      .map(
-        (c) => `
-        <div class="logo-cand-item" title="${escapeHtml(c.name)} (${escapeHtml(c.source)})" data-url="${escapeHtml(c.url)}" data-id="${escapeHtml(c.id || '')}">
-          <img src="${escapeHtml(c.url)}" alt="${escapeHtml(c.name)}" />
+  // ---------------------------------------------------------------------
+  // Categories tab
+  // ---------------------------------------------------------------------
+
+  function categoriesTab() {
+    const rows = state.detail.categories.map((category) => `
+      <tr>
+        <td class="cell-strong">${esc(category.name)}</td>
+        <td class="num">${fmtCount(category.count)}</td>
+        <td class="actions">
+          <button class="icon-btn" data-menu="category" data-name="${esc(category.name)}" aria-label="Category actions">${ICONS.dots}</button>
+        </td>
+      </tr>`).join('');
+    return `<div class="panel"><div class="table-wrap"><table>
+      <thead><tr><th>Category</th><th class="num">Channels</th><th class="actions"></th></tr></thead>
+      <tbody>${rows || '<tr><td colspan="3" class="cell-muted" style="padding:32px;text-align:center">No categories yet. Import or edit channels to create some.</td></tr>'}</tbody>
+    </table></div></div>`;
+  }
+
+  function renameCategory(name) {
+    openDialog({
+      title: 'Rename category',
+      subtitle: name,
+      submitLabel: 'Rename',
+      body: `<div class="field"><label for="cat-new">New name</label>
+        <input id="cat-new" name="name" required maxlength="120" value="${esc(name)}"></div>`,
+      onSubmit: async (form) => {
+        const next = form.elements.name.value.trim();
+        if (!next) throw new Error('Enter a category name.');
+        await api('/api/playlists/' + encodeURIComponent(state.detail.playlist.id) + '/categories/rename',
+          { method: 'POST', body: { from: name, to: next } });
+        toast('Category renamed.');
+        await loadDetail(state.detail.playlist.id);
+        drawDetail();
+      }
+    });
+  }
+
+  async function deleteCategory(name) {
+    const ok = await confirmDialog({
+      title: 'Delete category',
+      message: 'Delete the category "' + name + '" and every channel in it?',
+      confirmLabel: 'Delete category'
+    });
+    if (!ok) return;
+    await api('/api/playlists/' + encodeURIComponent(state.detail.playlist.id) + '/categories/delete',
+      { method: 'POST', body: { name } });
+    toast('Category deleted.');
+    await loadDetail(state.detail.playlist.id);
+    drawDetail();
+  }
+
+  // ---------------------------------------------------------------------
+  // Playlist settings tab
+  // ---------------------------------------------------------------------
+
+  function settingsTab() {
+    const playlist = state.detail.playlist;
+    return `
+      <form id="playlist-settings">
+        <section class="section">
+          <div class="section-head"><h2>Details</h2></div>
+          <div class="section-body">
+            <div class="form-narrow">
+              <div class="field"><label for="set-name">Name</label>
+                <input id="set-name" name="name" required maxlength="120" value="${esc(playlist.name)}"></div>
+              <div class="field"><label for="set-desc">Description <span class="label-note">(optional)</span></label>
+                <input id="set-desc" name="description" maxlength="500" value="${esc(playlist.description || '')}"></div>
+              <div class="field"><label for="set-epg">EPG URL <span class="label-note">(optional)</span></label>
+                <input id="set-epg" name="epg_url" type="url" maxlength="2000" value="${esc(playlist.epg_url || '')}" placeholder="https://example.com/guide.xml">
+                <p class="hint">Written to the playlist header for IPTV players.</p></div>
+            </div>
+          </div>
+          <div class="section-foot"><button class="btn btn-primary" type="submit">Save changes</button></div>
+        </section>
+      </form>
+
+      <section class="section">
+        <div class="section-head">
+          <div><h2>Subscription link</h2><p class="section-sub">Anyone with this link can read this playlist.</p></div>
+          <button class="btn btn-sm" data-act="rotate-share" data-id="${esc(playlist.id)}">${ICONS.refresh}Rotate</button>
         </div>
-      `
-      )
-      .join('');
+        <div class="section-body">
+          <div class="link-row">
+            <input id="share-url" type="text" readonly value="${esc(playlist.share_url)}" aria-label="Subscription URL">
+            <button class="btn btn-sm" data-act="copy" data-copy="${esc(playlist.share_url)}">${ICONS.copy}Copy</button>
+            <button class="btn btn-sm" data-act="copy" data-copy="${esc(playlist.share_url.replace(/\.m3u$/, '.m3u8'))}">${ICONS.copy}.m3u8</button>
+            <a class="btn btn-sm" href="/api/playlists/${encodeURIComponent(playlist.id)}/export.m3u" download>${ICONS.download}M3U file</a>
+          </div>
+        </div>
+      </section>
 
-    row.querySelectorAll('.logo-cand-item').forEach((item) => {
-      item.addEventListener('click', () => {
-        const url = item.getAttribute('data-url');
-        const cid = item.getAttribute('data-id');
-        document.getElementById('chLogo').value = url;
-        document.getElementById('chLogoPreview').src = url;
-        if (cid && !document.getElementById('chTvgId').value) {
-          document.getElementById('chTvgId').value = cid;
+      <section class="section">
+        <div class="section-head"><div><h2>Delete playlist</h2><p class="section-sub">Removes the playlist and all of its channels.</p></div></div>
+        <div class="section-body">
+          <button class="btn btn-danger" data-act="delete-playlist" data-id="${esc(playlist.id)}">${ICONS.trash}Delete playlist</button>
+        </div>
+      </section>`;
+  }
+
+  function bindSettingsForm() {
+    const form = $('#playlist-settings');
+    if (!form) return;
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const button = $('button[type="submit"]', form);
+      const body = {
+        name: form.elements.name.value.trim(),
+        description: form.elements.description.value.trim(),
+        epg_url: form.elements.epg_url.value.trim()
+      };
+      if (!body.name) { toast('Enter a playlist name.', 'error'); form.elements.name.focus(); return; }
+      busy(button, true, 'Saving');
+      try {
+        await api('/api/playlists/' + encodeURIComponent(state.detail.playlist.id), { method: 'PATCH', body });
+        toast('Playlist updated.');
+        await loadDetail(state.detail.playlist.id);
+        drawDetail();
+      } catch (error) {
+        toast(error.message, 'error');
+        busy(button, false);
+      }
+    });
+    const shareInput = $('#share-url');
+    if (shareInput) shareInput.addEventListener('focus', () => shareInput.select());
+  }
+
+  // ---------------------------------------------------------------------
+  // Channel editor (side panel)
+  // ---------------------------------------------------------------------
+
+  function openChannelPanel(channel, playlistId) {
+    const isEdit = Boolean(channel);
+    openPanel({
+      title: isEdit ? 'Edit channel' : 'Add channel',
+      subtitle: isEdit ? channel.name : 'New entry in this playlist',
+      submitLabel: isEdit ? 'Save changes' : 'Add channel',
+      body: `
+        <div class="field"><label for="ch-name">Name</label>
+          <input id="ch-name" name="name" required maxlength="300" value="${esc(channel ? channel.name : '')}"></div>
+        <div class="field"><label for="ch-url">Stream URL</label>
+          <textarea id="ch-url" name="url" required placeholder="https://example.com/live.m3u8">${esc(channel ? channel.url : '')}</textarea></div>
+        <div class="field-row">
+          <div class="field"><label for="ch-category">Category</label>
+            <input id="ch-category" name="category" maxlength="120" list="category-options" value="${esc(channel ? channel.category : '')}" placeholder="Uncategorized">
+            <datalist id="category-options">${(state.detail ? state.detail.categories : []).map((c) => `<option value="${esc(c.name)}">`).join('')}</datalist></div>
+          <div class="field"><label for="ch-chno">Channel number</label>
+            <input id="ch-chno" name="chno" maxlength="40" value="${esc(channel ? channel.chno : '')}"></div>
+        </div>
+        <div class="field-row">
+          <div class="field"><label for="ch-tvg">EPG ID</label>
+            <input id="ch-tvg" name="tvg_id" maxlength="200" value="${esc(channel ? channel.tvg_id : '')}"></div>
+          <div class="field"><label for="ch-tvgname">EPG name</label>
+            <input id="ch-tvgname" name="tvg_name" maxlength="200" value="${esc(channel ? channel.tvg_name : '')}"></div>
+        </div>
+        <div class="field"><label for="ch-logo">Logo URL</label>
+          <input id="ch-logo" name="logo" type="url" maxlength="2000" value="${esc(channel ? channel.logo : '')}"></div>
+        <div class="field-row">
+          <div class="field"><label for="ch-ua">HTTP user agent</label>
+            <input id="ch-ua" name="user_agent" maxlength="500" value="${esc(channel ? channel.user_agent : '')}"></div>
+          <div class="field"><label for="ch-ref">HTTP referrer</label>
+            <input id="ch-ref" name="referrer" type="url" maxlength="2000" value="${esc(channel ? channel.referrer : '')}"></div>
+        </div>
+        <label class="checkbox"><input type="checkbox" name="enabled" ${!channel || channel.enabled ? 'checked' : ''}>Enabled</label>`,
+      onSubmit: async (form) => {
+        const body = {
+          name: form.elements.name.value.trim(), url: form.elements.url.value.trim(), category: form.elements.category.value.trim(),
+          chno: form.elements.chno.value.trim(), tvg_id: form.elements.tvg_id.value.trim(), tvg_name: form.elements.tvg_name.value.trim(),
+          logo: form.elements.logo.value.trim(), user_agent: form.elements.user_agent.value.trim(),
+          referrer: form.elements.referrer.value.trim(), enabled: form.elements.enabled.checked
+        };
+        if (!body.name) throw new Error('Enter a channel name.');
+        if (!body.url) throw new Error('Enter a stream URL.');
+        if (isEdit) {
+          await api('/api/channels/' + encodeURIComponent(channel.id), { method: 'PATCH', body });
+          toast('Channel updated.');
+        } else {
+          await api('/api/playlists/' + encodeURIComponent(playlistId) + '/channels', { method: 'POST', body });
+          toast('Channel added.');
+        }
+        await loadDetail(state.detail.playlist.id);
+        drawDetail();
+      }
+    });
+  }
+
+  // ---------------------------------------------------------------------
+  // Import
+  // ---------------------------------------------------------------------
+
+  function openImportDialog(playlistId) {
+    let preview = null;
+    let sourceMode = 'url';
+    modal.innerHTML = `
+      <form>
+        <div class="dialog-head">
+          <div><h2 id="modal-title">Import channels</h2>
+          <p class="dialog-sub">Preview first. Duplicates are skipped by stream URL.</p></div>
+          <button type="button" class="icon-btn" data-close aria-label="Close">${ICONS.x}</button>
+        </div>
+        <div class="dialog-body">
+          <div class="alert alert-error dialog-error" hidden></div>
+          <div id="import-step-1">
+            <div class="tabs" role="tablist">
+              <button type="button" class="tab active" data-mode="url">From URL</button>
+              <button type="button" class="tab" data-mode="paste">Paste text</button>
+              <button type="button" class="tab" data-mode="file">From file</button>
+            </div>
+            <div data-pane="url">
+              <div class="field"><label for="import-url">Playlist URL</label>
+                <input id="import-url" type="url" placeholder="https://example.com/playlist.m3u" spellcheck="false"></div>
+            </div>
+            <div data-pane="paste" hidden>
+              <div class="field"><label for="import-text">M3U content</label>
+                <textarea id="import-text" placeholder="#EXTM3U&#10;#EXTINF:-1 tvg-id=&quot;...&quot; group-title=&quot;News&quot;,Channel name&#10;https://.../live.m3u8" style="min-height:170px;font-family:var(--mono);font-size:11.5px"></textarea></div>
+            </div>
+            <div data-pane="file" hidden>
+              <div class="field"><label for="import-file">M3U or M3U8 file</label>
+                <input id="import-file" type="file" accept=".m3u,.m3u8,audio/x-mpegurl,text/plain"></div>
+            </div>
+            <p class="hint">Remote playlists are fetched by the server. Private network addresses are refused.</p>
+          </div>
+          <div id="import-step-2" hidden></div>
+        </div>
+        <div class="dialog-foot">
+          <button type="button" class="btn" data-close>Cancel</button>
+          <button type="submit" class="btn btn-primary" id="import-submit">Preview</button>
+        </div>
+      </form>`;
+    const form = $('form', modal);
+    const errorBox = $('.dialog-error', modal);
+    const submit = $('#import-submit');
+    $$('[data-close]', modal).forEach((button) => button.addEventListener('click', closeDialog));
+    $$('.tab', modal).forEach((tab) => tab.addEventListener('click', () => {
+      sourceMode = tab.dataset.mode;
+      $$('.tab', modal).forEach((t) => t.classList.toggle('active', t === tab));
+      $$('[data-pane]', modal).forEach((pane) => { pane.hidden = pane.dataset.pane !== sourceMode; });
+    }));
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      errorBox.hidden = true;
+      if (preview) {
+        const selected = $$('input[name="import-cat"]:checked', modal).map((box) => box.value);
+        busy(submit, true, 'Importing');
+        try {
+          const payload = { categories: selected };
+          if (preview.text !== null) payload.text = preview.text;
+          else payload.url = preview.url;
+          const result = await api('/api/playlists/' + encodeURIComponent(playlistId) + '/import', {
+            method: 'POST',
+            body: payload
+          });
+          const summary = result.summary;
+          toast(`Imported ${summary.imported} channels. ${summary.duplicates} duplicates skipped.`);
+          closeDialog();
+          await loadDetail(playlistId);
+          drawDetail();
+        } catch (error) {
+          errorBox.textContent = error.message;
+          errorBox.hidden = false;
+          busy(submit, false);
+        }
+        return;
+      }
+      let text = '';
+      if (sourceMode === 'url') {
+        const url = $('#import-url').value.trim();
+        if (!url) { errorBox.textContent = 'Enter a playlist URL.'; errorBox.hidden = false; return; }
+        busy(submit, true, 'Fetching');
+        try {
+          const data = await api('/api/playlists/' + encodeURIComponent(playlistId) + '/import/preview',
+            { method: 'POST', body: { url } });
+          preview = { ...data, text: null, url };
+          busy(submit, false);
+          showImportPreview(preview);
+        } catch (error) {
+          errorBox.textContent = error.message;
+          errorBox.hidden = false;
+          busy(submit, false);
+        }
+        return;
+      }
+      if (sourceMode === 'paste') {
+        text = $('#import-text').value;
+        if (!text.trim()) { errorBox.textContent = 'Paste playlist text first.'; errorBox.hidden = false; return; }
+      } else {
+        const file = $('#import-file').files[0];
+        if (!file) { errorBox.textContent = 'Choose a playlist file.'; errorBox.hidden = false; return; }
+        text = await file.text();
+      }
+      busy(submit, true, 'Reading');
+      try {
+        const data = await api('/api/playlists/' + encodeURIComponent(playlistId) + '/import/preview',
+          { method: 'POST', body: { text } });
+        preview = { ...data, text };
+        busy(submit, false);
+        showImportPreview(preview);
+      } catch (error) {
+        errorBox.textContent = error.message;
+        errorBox.hidden = false;
+        busy(submit, false);
+      }
+    });
+    modal.showModal();
+    $('#import-url').focus();
+
+    function showImportPreview(data) {
+      const categories = data.categories.map((category) => `
+        <div class="category-row">
+          <label><input type="checkbox" name="import-cat" value="${esc(category.name)}" checked>
+            ${esc(category.name)}</label>
+          <span class="count">${category.count}</span>
+        </div>`).join('');
+      $('#import-step-1').hidden = true;
+      $('#import-step-2').hidden = false;
+      $('#import-step-2').innerHTML = `
+        <div class="import-summary">
+          <div class="import-stat"><strong>${fmtCount(data.total)}</strong>channels found</div>
+          <div class="import-stat"><strong>${fmtCount(data.new)}</strong>new</div>
+          <div class="import-stat"><strong>${fmtCount(data.duplicates)}</strong>duplicates</div>
+          <div class="import-stat"><strong>${fmtCount(data.categories.length)}</strong>categories</div>
+        </div>
+        ${data.epg_url ? `<p class="hint">EPG URL found: <span class="mono">${esc(data.epg_url)}</span>. It is added if the playlist has none.</p>` : ''}
+        ${data.categories.length ? `<div class="field" style="margin-top:12px"><label>Categories to import</label>
+          <div class="category-list">${categories}</div>
+          <p class="hint"><button type="button" class="link-btn" data-act="toggle-all-categories">Select all / none</button></p></div>` : ''}
+        <p class="hint">${data.sample.length ? 'Sample: ' + data.sample.slice(0, 5).map((c) => esc(c.name)).join(', ') : ''}</p>`;
+      submit.textContent = 'Import ' + data.new + ' channels';
+      $$('#import-step-2 [data-act="toggle-all-categories"]').forEach((button) => {
+        button.addEventListener('click', () => {
+          const boxes = $$('#import-step-2 input[name="import-cat"]');
+          const all = boxes.every((box) => box.checked);
+          boxes.forEach((box) => { box.checked = !all; });
+        });
+      });
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // Stream preview
+  // ---------------------------------------------------------------------
+
+  function openPlayer(channel) {
+    modal.innerHTML = `
+      <div>
+        <div class="dialog-head">
+          <div><h2 id="modal-title">${esc(channel.name)}</h2>
+          <p class="dialog-sub">${esc(channel.category || 'Uncategorized')}</p></div>
+          <button type="button" class="icon-btn" data-close aria-label="Close">${ICONS.x}</button>
+        </div>
+        <div class="dialog-body">
+          <div class="player-wrap"><video id="player" controls playsinline autoplay></video></div>
+          <div class="player-status" id="player-status"><span class="spinner"></span>Starting preview…</div>
+          <div class="player-actions">
+            <button class="btn btn-sm" data-act="copy" data-copy="${esc(channel.url)}">${ICONS.copy}Copy stream URL</button>
+            <a class="btn btn-sm" href="${safeUrl(channel.url)}" target="_blank" rel="noopener noreferrer">${ICONS.external}Open direct</a>
+          </div>
+        </div>
+      </div>`;
+    $$('[data-close]', modal).forEach((button) => button.addEventListener('click', closeDialog));
+    modal.showModal();
+    const video = $('#player');
+    const status = $('#player-status');
+    let hls = null;
+    const source = '/api/proxy?url=' + encodeURIComponent(channel.url)
+      + (channel.user_agent ? '&ua=' + encodeURIComponent(channel.user_agent) : '')
+      + (channel.referrer ? '&ref=' + encodeURIComponent(channel.referrer) : '');
+    const fail = (message) => {
+      status.innerHTML = '<span class="status status-offline">Preview unavailable</span><span>' + esc(message) + '</span>';
+    };
+    if (window.Hls && window.Hls.isSupported()) {
+      hls = new window.Hls({ maxBufferLength: 20, enableWorker: true });
+      hls.loadSource(source);
+      hls.attachMedia(video);
+      hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
+        status.textContent = 'Connected. The stream may start muted until you press play.';
+        video.play().catch(() => {});
+      });
+      hls.on(window.Hls.Events.ERROR, (event, data) => {
+        if (data && data.fatal) {
+          const message = data.type === 'networkError' ? 'The stream server did not return playable video.'
+            : data.type === 'mediaError' ? 'The browser could not decode this stream.' : 'The stream could not be loaded.';
+          fail(message);
+          hls.destroy();
+          hls = null;
         }
       });
-    });
-  } catch (err) {
-    row.innerHTML = `<small style="color:#fca5a5;">${escapeHtml(err.message)}</small>`;
+    } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+      video.src = source;
+      video.addEventListener('loadedmetadata', () => { status.textContent = 'Connected.'; video.play().catch(() => {}); }, { once: true });
+      video.addEventListener('error', () => fail('The browser could not play this stream.'), { once: true });
+    } else {
+      fail('This browser does not support HLS playback.');
+    }
+    modal.addEventListener('close', () => {
+      if (hls) { hls.destroy(); hls = null; }
+      video.removeAttribute('src');
+      video.load();
+    }, { once: true });
   }
-}
 
-async function quickAutoLogo(channelId) {
-  try {
-    const res = await api(`/api/playlists/${state.currentPlaylistId}/channels/auto-logos`, {
-      method: 'POST',
-      body: JSON.stringify({ ids: [channelId], overwrite: true, include_generated: true }),
-    });
-    showToast(
-      res.matched_real > 0
-        ? '✨ Found & applied official channel logo!'
-        : '✨ Applied custom studio badge logo!'
-    );
-    await loadCurrentPlaylistDetails();
-  } catch (err) {
-    showToast(`❌ ${err.message}`);
-  }
-}
-
-async function deleteSingleChannel(channelId) {
-  try {
-    await api(`/api/playlists/${state.currentPlaylistId}/channels/bulk-delete`, {
-      method: 'POST',
-      body: JSON.stringify({ ids: [channelId] }),
-    });
-    state.selectedChannelIds.delete(channelId);
-    showToast('🗑️ Channel removed from playlist');
-    await loadPlaylists(state.currentPlaylistId);
-  } catch (err) {
-    showToast(`❌ ${err.message}`);
-  }
-}
-
-async function removeChannelFromCategory(channelId) {
-  try {
-    await api(`/api/playlists/${state.currentPlaylistId}/channels/bulk-category`, {
-      method: 'POST',
-      body: JSON.stringify({ ids: [channelId], category: 'Uncategorized' }),
-    });
-    showToast('🏷️ Channel removed from category (moved to Uncategorized)');
-    await loadCurrentPlaylistDetails();
-  } catch (err) {
-    showToast(`❌ ${err.message}`);
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Live HLS (.m3u8) Stream Player
-// ---------------------------------------------------------------------------
-
-// hls.js is loaded on demand (first playback) instead of blocking page load.
-const HLS_CDN_URL = 'https://cdn.jsdelivr.net/npm/hls.js@1.5.13';
-let hlsLoaderPromise = null;
-
-function loadHls() {
-  if (window.Hls) return Promise.resolve();
-  if (!hlsLoaderPromise) {
-    hlsLoaderPromise = new Promise((resolve, reject) => {
+  function loadHls() {
+    if (window.Hls) return Promise.resolve();
+    return new Promise((resolve, reject) => {
       const script = document.createElement('script');
-      script.src = HLS_CDN_URL;
+      script.src = 'https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js';
       script.onload = resolve;
-      script.onerror = () => {
-        hlsLoaderPromise = null;
-        reject(new Error('hls.js failed to load'));
-      };
+      script.onerror = () => reject(new Error('The HLS player library could not be loaded.'));
       document.head.appendChild(script);
     });
   }
-  return hlsLoaderPromise;
-}
 
-// dembed.st serves its player only to pages referred from thedaddy.li; from any
-// other referrer it answers 403 and renders "Not allowed to stream". Their own
-// watch page is the sanctioned embedder, so map a dembed URL to it.
-function providerWatchUrl(target) {
-  try {
-    const parsed = new URL(target, window.location.href);
-    if (!/(^|\.)dembed\.st$/i.test(parsed.hostname)) return '';
-    const id = parsed.searchParams.get('id') || '';
-    return /^\d+$/.test(id) ? `https://thedaddy.li/stream/stream-${id}.php` : '';
-  } catch (_) {
-    return '';
-  }
-}
+  // ---------------------------------------------------------------------
+  // Sources
+  // ---------------------------------------------------------------------
 
-function playStreamUrl(name, url, forceProxy = false, referrer = '', userAgent = '', playMode = '') {
-  const dock = document.getElementById('livePlayerDock');
-  const video = document.getElementById('hlsVideo');
-  const overlay = document.getElementById('playerStatusOverlay');
-  const proxyBadge = document.getElementById('playerProxyBadge');
-  const proxyToggleState = document.getElementById('proxyToggleState');
-
-  dock.classList.remove('hidden');
-  overlay.classList.add('hidden');
-  document.getElementById('playerChannelName').textContent = name || 'Stream Preview';
-  document.getElementById('playerStreamUrl').value = url;
-
-  const staleFrame = document.getElementById('embedPlayerFrame');
-  if (staleFrame) staleFrame.remove();
-  const staleOpenLink = document.getElementById('embedOpenLink');
-  if (staleOpenLink) staleOpenLink.remove();
-  video.style.display = '';
-
-  if (state.hlsInstance) {
-    state.hlsInstance.destroy();
-    state.hlsInstance = null;
-  }
-
-  // Streams that need a Referer/User-Agent cannot send one from a <video> tag,
-  // so they always start through the proxy, which forwards those headers.
-  // tvnow's cache edge (wonvt.st) only answers the tvnow.st referrer and its CORS
-  // allows that origin alone, so it has to go through the proxy even when the
-  // channel record carries no referrer; the proxy supplies the default.
-  let refererLockedHost = false;
-  try {
-    refererLockedHost = /(^|\.)wonvt\.st$/i.test(new URL(url, window.location.href).hostname);
-  } catch (_) {}
-  const needsHeaders = Boolean(referrer || userAgent || refererLockedHost);
-  const useProxy = Boolean(forceProxy || needsHeaders || state.forceStreamProxy);
-  const proxyUrlFor = (target) => {
-    let out = `/api/proxy-stream?url=${encodeURIComponent(target)}`;
-    if (referrer) out += `&ref=${encodeURIComponent(referrer)}`;
-    if (userAgent) out += `&ua=${encodeURIComponent(userAgent)}`;
-    return out;
-  };
-  if (proxyToggleState) {
-    proxyToggleState.textContent = useProxy ? 'ON (Proxy)' : 'Auto';
-  }
-  if (proxyBadge) {
-    proxyBadge.classList.toggle('hidden', !useProxy);
-  }
-
-  // Provider pages that run their own player (dembed.st, thedaddy.li watch pages,
-  // pflix.net) refuse this server's datacenter IP and set a signed/Cloudflare
-  // challenge no plain fetch can satisfy. Embedding the page lets the viewer's own
-  // browser load it from their IP, exactly like the provider's site does.
-  const EMBED_HOSTS = /(^|\.)(dembed\.st|pflix\.net|thedaddy\.li|dlhd\.dad)$/i;
-  let embedMode = playMode === 'iframe';
-  try {
-    embedMode = embedMode || EMBED_HOSTS.test(new URL(url, window.location.href).hostname);
-  } catch (_) {}
-
-  if (embedMode) {
-    const frame = document.createElement('iframe');
-    frame.id = 'embedPlayerFrame';
-    frame.className = 'embed-player-frame';
-    // dembed.st answers 403 and "Not allowed to stream" unless its own request
-    // carries a thedaddy.li referrer, which a frame we create never has. Its watch
-    // page embeds the player with that referrer, so frame that and let it embed.
-    const frameSrc = providerWatchUrl(url) || url;
-    frame.src = frameSrc;
-    frame.setAttribute('allow', 'autoplay; fullscreen; encrypted-media; picture-in-picture');
-    frame.setAttribute('allowfullscreen', '');
-    // The provider player refuses to play when it sees no referrer, so send our origin
-    // instead of stripping it; cross-origin embeds only ever receive the origin.
-    frame.referrerPolicy = 'origin';
-    video.style.display = 'none';
-    video.parentElement.insertBefore(frame, video);
-    const openLink = document.createElement('a');
-    openLink.id = 'embedOpenLink';
-    openLink.className = 'embed-open-link';
-    openLink.href = `/watch?u=${encodeURIComponent(frameSrc)}&name=${encodeURIComponent(name || '')}`;
-    openLink.target = '_blank';
-    openLink.rel = 'noopener';
-    openLink.textContent = 'Open player in its own page';
-    video.parentElement.insertBefore(openLink, video);
-    if (proxyBadge) proxyBadge.classList.add('hidden');
-    if (proxyToggleState) proxyToggleState.textContent = 'Embedded player';
-    return;
-  }
-
-  let triedProxyFallback = useProxy;
-
-  function initPlayer(srcUrl, isProxied) {
-    if (state.hlsInstance) {
-      state.hlsInstance.destroy();
-      state.hlsInstance = null;
+  async function renderSources(seq) {
+    const header = pageHead('Sources', 'Subscription URLs that can refresh signed channel links.',
+      '<button class="btn btn-primary" data-act="new-source">' + ICONS.plus + 'Add source</button>');
+    pageEl.innerHTML = header + loadingPage();
+    const data = await api('/api/sources');
+    if (seq !== routeSeq) return;
+    state.sources = data.items;
+    if (!data.items.length) {
+      pageEl.innerHTML = header + emptyState('No sources yet',
+        'Add a provider subscription URL. Syncing it updates channel links without deleting your playlist.',
+        '<button class="btn btn-primary" data-act="new-source">' + ICONS.plus + 'Add source</button>', ICONS.link);
+      return;
     }
+    const rows = data.items.map((source) => `
+      <tr>
+        <td><span class="cell-strong">${esc(source.name)}</span>
+          ${source.last_error ? `<span class="cell-sub" style="color:var(--error)">${esc(source.last_error)}</span>` : ''}</td>
+        <td class="cell-mono col-hide-sm"><span class="truncate" title="${esc(source.url)}">${esc(source.url)}</span></td>
+        <td class="num">${fmtCount(source.linked_channels || 0)}</td>
+        <td class="cell-muted col-hide-md">${source.last_synced_at ? fmtAgo(source.last_synced_at) : 'Never'}</td>
+        <td>${source.enabled ? '<span class="status status-online">Enabled</span>' : '<span class="status status-unknown">Disabled</span>'}</td>
+        <td class="actions"><button class="icon-btn" data-menu="source" data-id="${esc(source.id)}" aria-label="Source actions">${ICONS.dots}</button></td>
+      </tr>`).join('');
+    pageEl.innerHTML = header + `
+      <div class="panel"><div class="table-wrap"><table>
+        <thead><tr><th>Name</th><th class="col-hide-sm">URL</th><th class="num">Channels</th>
+          <th class="col-hide-md">Last sync</th><th>Status</th><th class="actions"></th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table></div></div>
+      <p class="hint">Enabled sources are refreshed automatically every few hours. A failed sync never replaces a stored stream URL.</p>`;
+  }
 
-    if (proxyBadge) {
-      proxyBadge.classList.toggle('hidden', !isProxied);
-    }
-
-    if (window.Hls && Hls.isSupported() && (srcUrl.includes('.m3u8') || !srcUrl.endsWith('.mp4') || isProxied)) {
-      const hls = new Hls({
-        enableWorker: true,
-        manifestLoadingTimeOut: 12000,
-        levelLoadingTimeOut: 12000,
-        fragLoadingTimeOut: 14000,
-      });
-      state.hlsInstance = hls;
-      hls.loadSource(srcUrl);
-      hls.attachMedia(video);
-
-      hls.on(Hls.Events.MANIFEST_PARSED, () => {
-        overlay.classList.add('hidden');
-        video.play().catch(() => {});
-      });
-
-      hls.on(Hls.Events.ERROR, (_, data) => {
-        if (data.fatal) {
-          // If direct load failed due to browser CORS or network error, immediately retry via our server CORS proxy!
-          if (!triedProxyFallback && (data.type === Hls.ErrorTypes.NETWORK_ERROR || data.details === 'manifestLoadError')) {
-            triedProxyFallback = true;
-            console.log('[Player] Direct playback blocked by CORS. Auto-switching to built-in CORS Proxy...');
-            const proxyUrl = proxyUrlFor(url);
-            initPlayer(proxyUrl, true);
-            return;
-          }
-
-          overlay.classList.remove('hidden');
-          const details = data.details || data.type;
-          overlay.innerHTML = `
-            <div style="text-align:center; padding:12px 16px;">
-              <p style="font-weight:700; color:#f87171; margin-bottom:6px; font-size:0.85rem;">⚠️ Stream could not be decoded in-browser</p>
-              <p style="font-size:0.75rem; color:#cbd5e1; margin-bottom:12px; line-height:1.4;">${isProxied ? 'Remote stream server is offline, geo-restricted (403), or unreachable.' : 'Remote server did not respond with browser-compatible CORS headers.'}</p>
-              <div style="display:flex; gap:8px; justify-content:center; flex-wrap:wrap;">
-                <button type="button" class="btn btn-sm btn-primary" id="btnRetryProxyNow">⚡ Retry via Proxy</button>
-                <button type="button" class="btn btn-sm btn-secondary" id="btnCopyForVlcNow">📋 Copy for VLC</button>
-              </div>
-            </div>
-          `;
-          const btnRetry = document.getElementById('btnRetryProxyNow');
-          if (btnRetry) {
-            btnRetry.addEventListener('click', () => {
-              playStreamUrl(name, url, true);
-            });
-          }
-          const btnCopy = document.getElementById('btnCopyForVlcNow');
-          if (btnCopy) {
-            btnCopy.addEventListener('click', () => {
-              navigator.clipboard.writeText(url);
-              showToast('📋 Stream URL copied to clipboard for VLC / TiviMate!');
-            });
-          }
+  function openSourceDialog(source) {
+    openDialog({
+      title: source ? 'Edit source' : 'Add source',
+      submitLabel: source ? 'Save changes' : 'Add source',
+      body: `
+        <div class="field"><label for="src-name">Name</label>
+          <input id="src-name" name="name" required maxlength="120" value="${esc(source ? source.name : '')}" placeholder="Provider name"></div>
+        <div class="field"><label for="src-url">Playlist URL</label>
+          <input id="src-url" name="url" type="url" required maxlength="2000" value="${esc(source ? source.url : '')}" placeholder="https://provider.example/subscription.m3u"></div>
+        <p class="hint">The URL is fetched by the server. Only http and https are accepted.</p>`,
+      onSubmit: async (form) => {
+        const body = { name: form.elements.name.value.trim(), url: form.elements.url.value.trim() };
+        if (!body.name) throw new Error('Enter a source name.');
+        if (source) {
+          await api('/api/sources/' + encodeURIComponent(source.id), { method: 'PATCH', body });
+          toast('Source updated.');
+        } else {
+          await api('/api/sources', { method: 'POST', body });
+          toast('Source added.');
         }
+        await renderSources(routeSeq);
+      }
+    });
+  }
+
+  function openSyncDialog(source) {
+    const options = state.playlists.map((playlist) =>
+      `<option value="${esc(playlist.id)}">${esc(playlist.name)}</option>`).join('');
+    openDialog({
+      title: 'Sync source',
+      subtitle: source.name,
+      submitLabel: 'Sync now',
+      body: `
+        <div class="field"><label for="sync-playlist">Playlist</label>
+          <select id="sync-playlist" name="playlist_id" required>${options || '<option value="">No playlists</option>'}</select></div>
+        <p class="hint">New channels are added. Matching channels get the provider's fresh URL. Nothing is deleted.</p>`,
+      onSubmit: async (form) => {
+        const playlistId = form.elements.playlist_id.value;
+        if (!playlistId) throw new Error('Create a playlist first.');
+        const result = await api('/api/sources/' + encodeURIComponent(source.id) + '/sync',
+          { method: 'POST', body: { playlist_id: playlistId } });
+        const summary = result.summary;
+        toast(`Sync finished: ${summary.added} added, ${summary.updated} updated.`);
+        await renderSources(routeSeq);
+      }
+    });
+  }
+
+  async function deleteSource(source) {
+    const ok = await confirmDialog({
+      title: 'Delete source',
+      message: 'Remove the source "' + source.name + '"? Channels already imported stay in their playlists.',
+      confirmLabel: 'Delete source'
+    });
+    if (!ok) return;
+    await api('/api/sources/' + encodeURIComponent(source.id), { method: 'DELETE' });
+    toast('Source deleted.');
+    await renderSources(routeSeq);
+  }
+
+  // ---------------------------------------------------------------------
+  // Stream monitoring
+  // ---------------------------------------------------------------------
+
+  async function renderMonitor(seq) {
+    const monitor = state.monitor;
+    if (!state.playlists.length) {
+      try { state.playlists = (await api('/api/playlists')).items; } catch (error) { /* handled by the empty table */ }
+    }
+    if (seq !== routeSeq) return;
+    const playlistOptions = state.playlists.map((playlist) =>
+      `<option value="${esc(playlist.id)}" ${monitor.playlist === playlist.id ? 'selected' : ''}>${esc(playlist.name)}</option>`).join('');
+    pageEl.innerHTML = pageHead('Stream monitoring', 'Verify that channels actually return playable media.',
+      '<button class="btn" data-act="monitor-refresh">' + ICONS.refresh + 'Refresh</button>' +
+      '<button class="btn btn-primary" data-act="monitor-check-all">' + ICONS.check + 'Check all channels</button>') + `
+      <div id="monitor-summary" class="meta">
+        <div class="meta-cell"><div class="meta-label">Channels</div><div class="meta-value">—</div></div>
+      </div>
+      <div id="monitor-job"></div>
+      <div class="toolbar">
+        <div class="search">${ICONS.search}
+          <input id="monitor-search" type="search" placeholder="Search channels" value="${esc(monitor.q)}" aria-label="Search monitored channels"></div>
+        <select id="monitor-playlist" aria-label="Playlist"><option value="">All playlists</option>${playlistOptions}</select>
+        <select id="monitor-status" aria-label="Status">
+          <option value="attention" ${monitor.status === 'attention' ? 'selected' : ''}>Needs attention</option>
+          <option value="" ${monitor.status === '' ? 'selected' : ''}>All channels</option>
+          <option value="online" ${monitor.status === 'online' ? 'selected' : ''}>Online</option>
+          <option value="offline" ${monitor.status === 'offline' ? 'selected' : ''}>Offline</option>
+          <option value="unknown" ${monitor.status === 'unknown' ? 'selected' : ''}>Not checked</option>
+          <option value="warning" ${monitor.status === 'warning' ? 'selected' : ''}>Expiring</option>
+        </select>
+        <select id="monitor-sort" aria-label="Sort">
+          <option value="status" ${monitor.sort === 'status' ? 'selected' : ''}>Attention first</option>
+          <option value="name" ${monitor.sort === 'name' ? 'selected' : ''}>Name</option>
+          <option value="latency" ${monitor.sort === 'latency' ? 'selected' : ''}>Slowest first</option>
+        </select>
+      </div>
+      <div class="panel"><div class="table-wrap"><table class="search-table">
+        <thead><tr><th>Channel</th><th class="col-hide-sm">Playlist</th><th>Status</th>
+          <th class="num col-hide-md">Latency</th><th class="col-hide-md">Last checked</th><th class="actions"></th></tr></thead>
+        <tbody id="monitor-body"></tbody>
+      </table></div></div>
+      <div id="monitor-pager"></div>`;
+    bindMonitorControls();
+    await Promise.all([loadMonitor(), loadMonitorSummary()]);
+  }
+
+  function bindMonitorControls() {
+    const search = $('#monitor-search');
+    search.addEventListener('input', debounce(() => {
+      state.monitor.q = search.value.trim();
+      state.monitor.page = 1;
+      loadMonitor().catch((error) => toast(error.message, 'error'));
+    }, 280));
+    [['#monitor-playlist', 'playlist'], ['#monitor-status', 'status'], ['#monitor-sort', 'sort']].forEach(([selector, key]) => {
+      $(selector).addEventListener('change', (event) => {
+        state.monitor[key] = event.target.value;
+        state.monitor.page = 1;
+        loadMonitor().catch((error) => toast(error.message, 'error'));
       });
-    } else {
-      video.src = srcUrl;
-      video.play().catch(() => {
-        if (!triedProxyFallback) {
-          triedProxyFallback = true;
-          initPlayer(proxyUrlFor(url), true);
-          return;
-        }
-        overlay.classList.remove('hidden');
-        overlay.textContent = 'Unable to play stream directly in browser.';
+    });
+  }
+
+  async function loadMonitorSummary() {
+    try {
+      const data = await api('/api/admin/overview');
+      const summary = $('#monitor-summary');
+      if (!summary) return;
+      const last = data.last_health;
+      summary.innerHTML = `
+        <div class="meta-cell"><div class="meta-label">Channels</div><div class="meta-value">${fmtCount(data.channels)}</div>
+          <div class="meta-note">${fmtCount(data.channels_enabled)} enabled</div></div>
+        <div class="meta-cell"><div class="meta-label">Online</div><div class="meta-value">${fmtCount(data.status_counts.online)}</div>
+          <div class="meta-note">last stored result</div></div>
+        <div class="meta-cell"><div class="meta-label">Offline</div><div class="meta-value">${fmtCount(data.status_counts.offline)}</div>
+          <div class="meta-note">last stored result</div></div>
+        <div class="meta-cell"><div class="meta-label">Unknown</div><div class="meta-value">${fmtCount(data.status_counts.unknown)}</div>
+          <div class="meta-note">never checked or stale</div></div>
+        <div class="meta-cell"><div class="meta-label">Last check</div><div class="meta-value small">${last ? fmtAgo(last.ran_at) : 'Never'}</div>
+          <div class="meta-note">${last ? fmtCount(last.total_checked) + ' channels checked' : 'Run a check to start'}</div></div>`;
+    } catch (error) { /* summary is optional */ }
+  }
+
+  async function loadMonitor() {
+    const monitor = state.monitor;
+    const params = new URLSearchParams({
+      limit: '50', offset: String((monitor.page - 1) * 50), sort: monitor.sort, status: monitor.status
+    });
+    if (monitor.q) params.set('q', monitor.q);
+    if (monitor.playlist) params.set('playlist', monitor.playlist);
+    const data = await api('/api/monitor?' + params.toString());
+    const body = $('#monitor-body');
+    const pager = $('#monitor-pager');
+    if (!body) return;
+    if (!data.items.length) {
+      body.innerHTML = `<tr><td colspan="6" class="cell-muted" style="padding:32px;text-align:center">
+        No channels match this filter.${monitor.status === 'attention' ? ' Nothing needs attention right now.' : ''}</td></tr>`;
+      pager.innerHTML = '';
+      return;
+    }
+    monitor.items = data.items;
+    monitor.total = data.total;
+    body.innerHTML = data.items.map((channel) => `
+      <tr>
+        <td><span class="cell-strong">${esc(channel.name)}</span>
+          <span class="cell-sub">${esc(channel.category || 'Uncategorized')}</span></td>
+        <td class="cell-muted col-hide-sm">${esc(channel.playlist_name || '—')}</td>
+        <td>${statusInfo(channel.status, channel.status_note, channel.last_checked_at)}${channel.last_error ? `<span class="cell-sub">${esc(channel.last_error)}</span>` : ''}</td>
+        <td class="num col-hide-md">${fmtMs(channel.latency_ms)}</td>
+        <td class="cell-muted col-hide-md">${channel.last_checked_at ? fmtAgo(channel.last_checked_at) : '—'}</td>
+        <td class="actions"><button class="icon-btn" data-menu="monitor-channel" data-id="${esc(channel.id)}" aria-label="Channel actions">${ICONS.dots}</button></td>
+      </tr>`).join('');
+    pager.innerHTML = pagination(data.total, monitor.page, 50, 'monitor-page');
+  }
+
+  function showJobLine(regionId, textId, text) {
+    const region = $('#' + regionId);
+    if (!region) return;
+    region.innerHTML = `<div class="job-line"><span class="spinner"></span><span id="${textId}">${esc(text)}</span></div>`;
+  }
+
+  async function checkAllChannels(button) {
+    busy(button, true, 'Starting');
+    try {
+      const result = await api('/api/admin/check-all', { method: 'POST' });
+      busy(button, false);
+      showJobLine('monitor-job', 'monitor-job-text', 'Checking channels…');
+      const job = await pollJob(result.job_id, (update) => {
+        const text = $('#monitor-job-text');
+        if (text) text.textContent = `Checking ${update.done} of ${update.total} · ${update.online} online · ${update.offline} offline`;
       });
+      const region = $('#monitor-job');
+      if (region) region.innerHTML = '';
+      toast(`Check finished: ${job.online} online, ${job.offline} offline, ${job.unknown} unknown.`);
+      await Promise.all([loadMonitor(), loadMonitorSummary()]);
+    } catch (error) {
+      busy(button, false);
+      const region = $('#monitor-job');
+      if (region) region.innerHTML = '';
+      toast(error.message, 'error');
     }
   }
 
-  const initialUrl = useProxy ? proxyUrlFor(url) : url;
-  loadHls()
-    .catch(() => {})
-    .then(() => initPlayer(initialUrl, useProxy));
-}
+  async function checkPlaylist(playlistId, button) {
+    busy(button, true, 'Starting');
+    try {
+      const result = await api('/api/playlists/' + encodeURIComponent(playlistId) + '/check', { method: 'POST' });
+      busy(button, false);
+      showJobLine('job-region', 'job-text', 'Checking channels…');
+      const job = await pollJob(result.job_id, (update) => {
+        const text = $('#job-text');
+        if (text) text.textContent = `Checking ${update.done} of ${update.total} · ${update.online} online · ${update.offline} offline`;
+      });
+      const region = $('#job-region');
+      if (region) region.innerHTML = '';
+      toast(`Check finished: ${job.online} online, ${job.offline} offline, ${job.unknown} unknown.`);
+      await loadDetail(playlistId);
+      drawDetail();
+    } catch (error) {
+      busy(button, false);
+      const region = $('#job-region');
+      if (region) region.innerHTML = '';
+      toast(error.message, 'error');
+    }
+  }
 
-function playChannel(channelId) {
-  const ch = state.channels.find((c) => c.id === channelId);
-  if (!ch) return;
-  playStreamUrl(ch.name, ch.url, false, ch.referrer || '', ch.user_agent || '', ch.play_mode || '');
-}
+  async function checkOneChannel(channelId, button) {
+    if (button) busy(button, true, 'Checking');
+    try {
+      const result = await api('/api/channels/' + encodeURIComponent(channelId) + '/check', { method: 'POST' });
+      const job = await pollJob(result.job_id);
+      toast(`Check finished: ${job.online ? 'online' : job.offline ? 'offline' : 'unknown'}.`);
+      if (state.page === 'monitor') await Promise.all([loadMonitor(), loadMonitorSummary()]);
+      else if (state.detail) { await loadChannels(); drawChannelRows(); }
+    } catch (error) {
+      toast(error.message, 'error');
+    } finally {
+      if (button) busy(button, false);
+    }
+  }
 
-// ---------------------------------------------------------------------------
-// Category Manager Modal (Safe Event Delegation)
-// ---------------------------------------------------------------------------
+  async function pollJob(jobId, onUpdate) {
+    for (;;) {
+      const data = await api('/api/jobs/' + encodeURIComponent(jobId));
+      const job = data.job;
+      if (onUpdate) onUpdate(job);
+      if (job.status !== 'running') {
+        if (job.status === 'error') throw new Error(job.error || 'The check failed.');
+        return job;
+      }
+      await sleep(1000);
+    }
+  }
 
-function openCategoryManager() {
-  const cats = getCategoryCounts();
-  const list = document.getElementById('categoryManagerList');
+  // ---------------------------------------------------------------------
+  // Settings
+  // ---------------------------------------------------------------------
 
-  if (cats.length === 0) {
-    list.innerHTML = `<p style="color:#94a3b8;">No categories in this playlist yet.</p>`;
-  } else {
-    list.innerHTML = cats
-      .map(
-        ([cat, count], i) => `
-        <div class="cat-mgr-row">
-          <div class="cat-mgr-left">
-            <span>📁</span>
-            <input type="text" id="catInput_${i}" value="${escapeHtml(cat)}" />
-            <span class="nav-count">${count} ch</span>
-          </div>
-          <div class="card-btn-group">
-            <button class="btn-sm btn-glass" data-cat-act="rename" data-cat-idx="${i}">Rename</button>
-            <button class="btn-sm btn-glass" data-cat-act="empty" data-cat-idx="${i}">Empty Category</button>
-            <button class="btn-sm btn-danger" data-cat-act="delete" data-cat-idx="${i}">Delete Channels</button>
-          </div>
+  async function renderSettings(seq) {
+    pageEl.innerHTML = pageHead('Settings', 'Account, server and subscription link security.') + loadingPage();
+    const data = await api('/api/settings');
+    if (seq !== routeSeq) return;
+    pageEl.innerHTML = pageHead('Settings', 'Account, server and subscription link security.') + `
+      <section class="section">
+        <div class="section-head"><h2>Account</h2></div>
+        <div class="section-body">
+          <dl class="kv">
+            <dt>Email</dt><dd>${esc(data.user.email)}</dd>
+            <dt>Role</dt><dd style="text-transform:capitalize">${esc(data.user.role)}</dd>
+            <dt>Session expires</dt><dd>${fmtDate(data.expires_at)}</dd>
+            <dt>Auth service</dt><dd>${data.auth_enabled ? 'Neon Auth' : 'Not configured'}</dd>
+          </dl>
         </div>
-      `
-      )
-      .join('');
+      </section>
+      <section class="section">
+        <div class="section-head"><h2>Server</h2></div>
+        <div class="section-body">
+          <dl class="kv">
+            <dt>Application URL</dt><dd class="mono">${esc(data.base_url || 'Not configured')}</dd>
+            <dt>Version</dt><dd>${esc(data.version)}</dd>
+            <dt>Database</dt><dd>${esc(data.storage.storage)}${data.storage.database ? ' · ' + esc(data.storage.database) : ''}</dd>
+            <dt>Scheduled checks</dt><dd>${esc(data.scheduler.health)}</dd>
+            <dt>Scheduled source refresh</dt><dd>${esc(data.scheduler.sources)}</dd>
+          </dl>
+          <p class="hint">Set PUBLIC_BASE_URL on the host so subscription links show the public address.</p>
+        </div>
+      </section>
+      <section class="section">
+        <div class="section-head"><h2>Subscription link security</h2></div>
+        <div class="section-body">
+          <p class="hint" style="margin-top:0">Rotating all links revokes every shared playlist URL. Existing players stop working until you give them the new links.</p>
+          ${state.user.role === 'owner'
+            ? '<button class="btn btn-danger" data-act="rotate-all" style="margin-top:12px">Rotate all subscription links</button>'
+            : '<p class="hint">Only the owner can rotate every link.</p>'}
+        </div>
+      </section>`;
+  }
 
-    list.querySelectorAll('[data-cat-act]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const act = btn.getAttribute('data-cat-act');
-        const idx = parseInt(btn.getAttribute('data-cat-idx'), 10);
-        const oldCat = cats[idx][0];
-        if (act === 'rename') {
-          await renameCategory(oldCat, `catInput_${idx}`);
-        } else if (act === 'empty') {
-          await unassignCategory(oldCat);
-        } else if (act === 'delete') {
-          await deleteCategoryAndChannels(oldCat);
+  // ---------------------------------------------------------------------
+  // Administration
+  // ---------------------------------------------------------------------
+
+  async function renderAdmin(seq) {
+    pageEl.innerHTML = pageHead('Administration', 'Access control, audit trail and scheduled check history.') + loadingPage();
+    const [overview, admins, audit, health] = await Promise.all([
+      api('/api/admin/overview'), api('/api/admin/admins'), api('/api/admin/audit'), api('/api/admin/health-logs')
+    ]);
+    if (seq !== routeSeq) return;
+    const last = overview.last_health;
+    const owner = state.user.role === 'owner';
+    const adminRows = admins.items.map((item) => `
+      <tr>
+        <td><span class="cell-strong">${esc(item.email)}</span>${item.name ? `<span class="cell-sub">${esc(item.name)}</span>` : ''}</td>
+        <td style="text-transform:capitalize">${esc(item.role)}</td>
+        <td class="cell-muted col-hide-sm">${item.last_seen_at ? fmtAgo(item.last_seen_at) : 'Never'}</td>
+        <td class="cell-muted col-hide-md">${fmtShortDate(item.created_at)}</td>
+        <td class="actions">${owner && item.email !== state.user.email ? `<button class="link-btn danger" data-act="revoke-admin" data-id="${esc(item.user_id)}" data-email="${esc(item.email)}">Revoke</button>` : ''}</td>
+      </tr>`).join('');
+    const auditRows = audit.items.map((event) => `
+      <tr><td class="cell-muted" style="white-space:nowrap">${fmtDate(event.at)}</td>
+        <td class="col-hide-sm">${esc(event.actor_email || '—')}</td>
+        <td><span class="cell-mono">${esc(event.action)}</span></td>
+        <td class="cell-muted"><span class="truncate">${esc(event.detail)}</span></td></tr>`).join('');
+    const healthRows = health.items.map((run) => `
+      <tr><td>${fmtDate(run.ran_at)}</td><td class="cell-muted col-hide-sm">${esc(run.trigger_type)}</td>
+        <td class="num">${run.total_checked}</td><td class="num" style="color:var(--success)">${run.online_count}</td>
+        <td class="num" style="color:var(--error)">${run.offline_count}</td></tr>`).join('');
+    pageEl.innerHTML = pageHead('Administration', 'Access control, audit trail and scheduled check history.') + `
+      <div class="meta">
+        <div class="meta-cell"><div class="meta-label">Playlists</div><div class="meta-value">${fmtCount(overview.playlists)}</div></div>
+        <div class="meta-cell"><div class="meta-label">Channels</div><div class="meta-value">${fmtCount(overview.channels)}</div>
+          <div class="meta-note">${fmtCount(overview.channels_enabled)} enabled</div></div>
+        <div class="meta-cell"><div class="meta-label">Sources</div><div class="meta-value">${fmtCount(overview.sources)}</div></div>
+        <div class="meta-cell"><div class="meta-label">Active sessions</div><div class="meta-value">${fmtCount(overview.sessions)}</div></div>
+        <div class="meta-cell"><div class="meta-label">Last health check</div><div class="meta-value small">${last ? fmtAgo(last.ran_at) : 'Never'}</div>
+          <div class="meta-note">${last ? last.online_count + ' online · ' + last.offline_count + ' offline' : 'No runs yet'}</div></div>
+      </div>
+      <section class="section">
+        <div class="section-head">
+          <h2>Administrators</h2>
+          ${owner ? `<button class="btn btn-sm" data-act="grant-admin">${ICONS.plus}Grant access</button>` : ''}
+        </div>
+        <div class="panel"><div class="table-wrap"><table>
+          <thead><tr><th>Email</th><th>Role</th><th class="col-hide-sm">Last seen</th><th class="col-hide-md">Added</th><th class="actions"></th></tr></thead>
+          <tbody>${adminRows || '<tr><td colspan="5" class="cell-muted" style="padding:24px;text-align:center">No administrators.</td></tr>'}</tbody>
+        </table></div></div>
+        <p class="hint" style="padding:0 16px 12px">Only existing Neon Auth accounts can be granted access.</p>
+      </section>
+      <section class="section">
+        <div class="section-head"><h2>Scheduled health checks</h2></div>
+        <div class="panel"><div class="table-wrap"><table>
+          <thead><tr><th>Run</th><th class="col-hide-sm">Trigger</th><th class="num">Checked</th><th class="num">Online</th><th class="num">Offline</th></tr></thead>
+          <tbody>${healthRows || '<tr><td colspan="5" class="cell-muted" style="padding:24px;text-align:center">No checks have run yet.</td></tr>'}</tbody>
+        </table></div></div>
+      </section>
+      <section class="section">
+        <div class="section-head"><h2>Audit log</h2></div>
+        <div class="panel scroll"><div class="table-wrap"><table>
+          <thead><tr><th>Time</th><th class="col-hide-sm">Actor</th><th>Action</th><th>Detail</th></tr></thead>
+          <tbody>${auditRows || '<tr><td colspan="4" class="cell-muted" style="padding:24px;text-align:center">No events yet.</td></tr>'}</tbody>
+        </table></div></div>
+      </section>`;
+  }
+
+  function openGrantDialog() {
+    openDialog({
+      title: 'Grant admin access',
+      submitLabel: 'Grant access',
+      body: `
+        <div class="field"><label for="grant-email">Email address</label>
+          <input id="grant-email" name="email" type="email" required placeholder="person@example.com"></div>
+        <div class="field"><label for="grant-role">Role</label>
+          <select id="grant-role" name="role"><option value="admin">Admin</option><option value="owner">Owner</option></select></div>
+        <p class="hint">The account must already exist in Neon Auth.</p>`,
+      onSubmit: async (form) => {
+        await api('/api/admin/admins/grant', { method: 'POST', body: { email: form.elements.email.value.trim(), role: form.elements.role.value } });
+        toast('Admin access granted.');
+        await renderAdmin(routeSeq);
+      }
+    });
+  }
+
+  async function revokeAdmin(userId, email) {
+    const ok = await confirmDialog({
+      title: 'Revoke admin access',
+      message: 'Revoke admin access for ' + email + '? Their sessions end immediately.',
+      confirmLabel: 'Revoke access'
+    });
+    if (!ok) return;
+    await api('/api/admin/admins/revoke', { method: 'POST', body: { user_id: userId } });
+    toast('Admin access revoked.');
+    await renderAdmin(routeSeq);
+  }
+
+  // ---------------------------------------------------------------------
+  // Global actions
+  // ---------------------------------------------------------------------
+
+  document.addEventListener('change', (event) => {
+    if (!state.detail) return;
+    const row = event.target.closest('#channel-body input[data-select]');
+    if (row) { toggleRowSelection(row.dataset.select, row.checked); return; }
+    const all = event.target.closest('#check-all');
+    if (all) {
+      $$('#channel-body input[data-select]').forEach((box) => {
+        box.checked = all.checked;
+        if (all.checked) state.detail.selected.add(box.dataset.select);
+        else state.detail.selected.delete(box.dataset.select);
+        box.closest('tr').classList.toggle('selected', all.checked);
+      });
+      syncSelection();
+    }
+  });
+
+  document.addEventListener('click', async (event) => {
+    const target = event.target.closest('[data-act]');
+    if (!target) return;
+    const action = target.dataset.act;
+    const id = target.dataset.id;
+    if (action === 'copy') {
+      event.preventDefault();
+      const ok = await async_copy(target.dataset.copy || '');
+      toast(ok ? 'Copied to clipboard.' : 'Copy failed. Select the text and copy it manually.', ok ? '' : 'error');
+      return;
+    }
+    if (action === 'tab') {
+      event.preventDefault();
+      location.hash = '#/playlists/' + state.detail.playlist.id + '/' + target.dataset.tab;
+      return;
+    }
+    try {
+      if (action === 'retry') { await route(); }
+      else if (action === 'new-playlist') { openPlaylistDialog(null); }
+      else if (action === 'delete-playlist') {
+        const playlist = state.detail && state.detail.playlist.id === id ? state.detail.playlist : null;
+        if (playlist) await deletePlaylist(playlist);
+      }
+      else if (action === 'rotate-share') {
+        const playlist = state.detail && state.detail.playlist.id === id ? state.detail.playlist : null;
+        if (playlist) await rotateShare(playlist);
+      }
+      else if (action === 'playlist-menu') {
+        const playlist = state.detail && state.detail.playlist.id === id ? state.detail.playlist
+          : state.playlists.find((item) => item.id === id);
+        if (playlist) openRowMenu(target, openPlaylistMenu(playlist));
+      }
+      else if (action === 'new-channel') { openChannelPanel(null, id); }
+      else if (action === 'edit-channel') {
+        event.preventDefault();
+        const channel = (state.detail && state.detail.channels.items.find((item) => item.id === id)) || null;
+        if (channel) openChannelPanel(channel, channel.playlist_id);
+      }
+      else if (action === 'import') { openImportDialog(id); }
+      else if (action === 'check-playlist') { await checkPlaylist(id, target); }
+      else if (action === 'bulk-check') { await runBulk('check', target); }
+      else if (action === 'bulk-enable') { await runBulk('enable', target); }
+      else if (action === 'bulk-disable') { await runBulk('disable', target); }
+      else if (action === 'bulk-delete') { await runBulk('delete', target); }
+      else if (action === 'bulk-clear') {
+        state.detail.selected.clear();
+        $$('#channel-body input[data-select]').forEach((box) => { box.checked = false; box.closest('tr').classList.remove('selected'); });
+        syncSelection();
+      }
+      else if (action === 'new-source') { openSourceDialog(null); }
+      else if (action === 'monitor-check-all') { await checkAllChannels(target); }
+      else if (action === 'monitor-refresh') { await Promise.all([loadMonitor(), loadMonitorSummary()]); }
+      else if (action === 'grant-admin') { openGrantDialog(); }
+      else if (action === 'revoke-admin') { await revokeAdmin(id, target.dataset.email); }
+      else if (action === 'rotate-all') {
+        const ok = await confirmDialog({
+          title: 'Rotate every subscription link',
+          message: 'All shared playlist URLs stop working immediately. Continue?',
+          confirmLabel: 'Rotate all links'
+        });
+        if (ok) {
+          const result = await api('/api/admin/share/rotate-all', { method: 'POST' });
+          toast(`Rotated ${result.rotated} playlist links.`);
+          await renderSettings(routeSeq);
         }
-      });
-    });
-  }
-
-  openModal('categoryModal');
-}
-
-async function renameCategory(oldCat, inputId) {
-  const newCat = document.getElementById(inputId).value.trim();
-  if (!newCat || newCat === oldCat) return;
-  await api(`/api/playlists/${state.currentPlaylistId}/channels/category-action`, {
-    method: 'POST',
-    body: JSON.stringify({ operation: 'rename', category: oldCat, new_category: newCat }),
-  });
-  if (state.selectedCategory === oldCat) state.selectedCategory = newCat;
-  showToast(`📁 Renamed category "${oldCat}" → "${newCat}"`);
-  await loadPlaylists(state.currentPlaylistId);
-  openCategoryManager();
-}
-
-async function unassignCategory(cat) {
-  await api(`/api/playlists/${state.currentPlaylistId}/channels/category-action`, {
-    method: 'POST',
-    body: JSON.stringify({ operation: 'unassign_category', category: cat }),
-  });
-  if (state.selectedCategory === cat) state.selectedCategory = 'ALL';
-  showToast(`🏷️ Removed channels from "${cat}"`);
-  await loadPlaylists(state.currentPlaylistId);
-  openCategoryManager();
-}
-
-async function deleteCategoryAndChannels(cat) {
-  if (!confirm(`Delete category "${cat}" and remove all channels inside it from this playlist?`)) {
-    return;
-  }
-  await api(`/api/playlists/${state.currentPlaylistId}/channels/category-action`, {
-    method: 'POST',
-    body: JSON.stringify({ operation: 'remove_channels', category: cat }),
-  });
-  if (state.selectedCategory === cat) state.selectedCategory = 'ALL';
-  showToast(`🗑️ Deleted category "${cat}" and its channels`);
-  await loadPlaylists(state.currentPlaylistId);
-  openCategoryManager();
-}
-
-// ---------------------------------------------------------------------------
-// Event Listeners Setup
-// ---------------------------------------------------------------------------
-
-document.addEventListener('DOMContentLoaded', () => {
-  loadPlaylists();
-  setInterval(() => {
-    loadNetworkInfo();
-    loadSchedulerStatus();
-  }, 12000);
-
-  const heroCta = document.getElementById('btnHeroStart');
-  if (heroCta) {
-    heroCta.addEventListener('click', () => {
-      const target = document.getElementById('searchInput');
-      if (target) target.focus();
-    });
-  }
-
-  // Search & Filter
-  const searchInput = document.getElementById('searchInput');
-  const clearBtn = document.getElementById('btnClearSearch');
-  searchInput.addEventListener('input', (e) => {
-    state.searchQuery = e.target.value.trim();
-    clearBtn.classList.toggle('hidden', !state.searchQuery);
-    renderChannels();
-  });
-  clearBtn.addEventListener('click', () => {
-    searchInput.value = '';
-    state.searchQuery = '';
-    clearBtn.classList.add('hidden');
-    renderChannels();
-  });
-
-  document.getElementById('statusFilter').addEventListener('change', (e) => {
-    state.statusFilter = e.target.value;
-    renderCategoriesSidebar();
-    renderChannels();
-  });
-
-  // View Mode
-  document.getElementById('btnViewGrid').addEventListener('click', () => {
-    state.viewMode = 'grid';
-    document.getElementById('btnViewGrid').classList.add('active');
-    document.getElementById('btnViewTable').classList.remove('active');
-    renderChannels();
-  });
-  document.getElementById('btnViewTable').addEventListener('click', () => {
-    state.viewMode = 'table';
-    document.getElementById('btnViewTable').classList.add('active');
-    document.getElementById('btnViewGrid').classList.remove('active');
-    renderChannels();
-  });
-
-  // Public Accessible URL & Tunnel Modal Controls
-  const openPublicUrlHandler = async () => {
-    await loadNetworkInfo();
-    openModal('publicUrlModal');
-  };
-  document.getElementById('btnOpenTunnelModal').addEventListener('click', openPublicUrlHandler);
-  document.getElementById('btnOpenTunnelHero').addEventListener('click', openPublicUrlHandler);
-
-  document.getElementById('btnCopyLiveUrl').addEventListener('click', () => {
-    navigator.clipboard.writeText(document.getElementById('livePlaylistUrl').value);
-    showToast('🔗 Copied M3U subscription URL!');
-  });
-  document.getElementById('btnCopyLanUrl').addEventListener('click', () => {
-    navigator.clipboard.writeText(document.getElementById('lanPlaylistUrl').value);
-    showToast('🏠 Copied Local Wi-Fi / LAN M3U URL!');
-  });
-  document.getElementById('btnModalCopyPublicUrl').addEventListener('click', () => {
-    navigator.clipboard.writeText(document.getElementById('modalPublicPlaylistUrl').value);
-    showToast('🌍 Copied Public Internet M3U URL!');
-  });
-  document.getElementById('btnModalCopyLanUrl').addEventListener('click', () => {
-    navigator.clipboard.writeText(document.getElementById('modalLanPlaylistUrl').value);
-    showToast('🏠 Copied LAN M3U URL!');
-  });
-
-  document.getElementById('btnRestartTunnelLhr').addEventListener('click', async () => {
-    try {
-      showToast('🔄 Starting public HTTPS tunnel (localhost.run)...');
-      state.networkInfo = await api('/api/tunnel/action', {
-        method: 'POST',
-        body: JSON.stringify({ action: 'start', provider: 'localhost.run' }),
-      });
-      updateUrlBoxes();
-      showToast(
-        state.networkInfo.public_url
-          ? `🌍 Public URL Live: ${state.networkInfo.public_url}`
-          : '⏳ Tunnel connecting...'
-      );
-    } catch (err) {
-      showToast(`❌ ${err.message}`);
-    }
-  });
-
-  document.getElementById('btnRestartTunnelPinggy').addEventListener('click', async () => {
-    try {
-      showToast('🔄 Starting public HTTPS tunnel (Pinggy.io)...');
-      state.networkInfo = await api('/api/tunnel/action', {
-        method: 'POST',
-        body: JSON.stringify({ action: 'start', provider: 'pinggy' }),
-      });
-      updateUrlBoxes();
-    } catch (err) {
-      showToast(`❌ ${err.message}`);
-    }
-  });
-
-  document.getElementById('btnStopTunnel').addEventListener('click', async () => {
-    try {
-      state.networkInfo = await api('/api/tunnel/action', {
-        method: 'POST',
-        body: JSON.stringify({ action: 'stop' }),
-      });
-      updateUrlBoxes();
-      showToast('🛑 Public tunnel stopped');
-    } catch (err) {
-      showToast(`❌ ${err.message}`);
-    }
-  });
-
-  document.getElementById('btnSaveCustomBaseUrl').addEventListener('click', async () => {
-    try {
-      const custom_base_url = document.getElementById('customBaseUrlInput').value.trim();
-      state.networkInfo = await api('/api/tunnel/action', {
-        method: 'POST',
-        body: JSON.stringify({ action: 'custom', custom_base_url }),
-      });
-      updateUrlBoxes();
-      showToast('✅ Saved custom public domain!');
-    } catch (err) {
-      showToast(`❌ ${err.message}`);
-    }
-  });
-
-  // =========================================================================
-  // Main Panel Source Finder Modal (Bulk ≤100 Channel Names + Single Search)
-  // =========================================================================
-
-  document.getElementById('btnOpenSourceFinder').addEventListener('click', openBulkSourceFinderModal);
-  document.getElementById('tabBtnBulkSource').addEventListener('click', () => switchSourceModalTab('bulk'));
-  document.getElementById('tabBtnSingleSource').addEventListener('click', () => switchSourceModalTab('single'));
-  const tabBtnGh = document.getElementById('tabBtnGithubSource');
-  if (tabBtnGh) tabBtnGh.addEventListener('click', () => switchSourceModalTab('github'));
-  const tabBtnProv = document.getElementById('tabBtnProviders');
-  if (tabBtnProv) tabBtnProv.addEventListener('click', () => switchSourceModalTab('providers'));
-
-  const btnToggleAdd = document.getElementById('btnToggleAddProvider');
-  if (btnToggleAdd) {
-    btnToggleAdd.addEventListener('click', () => {
-      document.getElementById('addCustomProviderBox').classList.toggle('hidden');
-    });
-  }
-  const btnCancelAdd = document.getElementById('btnCancelAddProvider');
-  if (btnCancelAdd) {
-    btnCancelAdd.addEventListener('click', () => {
-      document.getElementById('addCustomProviderBox').classList.add('hidden');
-    });
-  }
-  const btnCommitAdd = document.getElementById('btnCommitAddProvider');
-  if (btnCommitAdd) {
-    btnCommitAdd.addEventListener('click', async () => {
-      const name = document.getElementById('newProvName').value.trim();
-      const url = document.getElementById('newProvUrl').value.trim();
-      const badge = document.getElementById('newProvBadge').value.trim();
-      if (!name || !url) {
-        showToast('Please enter both Provider Name and M3U URL');
-        return;
       }
-      btnCommitAdd.disabled = true;
-      btnCommitAdd.textContent = 'Fetching & Indexing...';
-      try {
-        const res = await api('/api/sources/providers/add', {
-          method: 'POST',
-          body: JSON.stringify({ name, url, badge }),
-        });
-        showToast(`🎉 ${res.message}`);
-        document.getElementById('newProvName').value = '';
-        document.getElementById('newProvUrl').value = '';
-        document.getElementById('newProvBadge').value = '';
-        document.getElementById('addCustomProviderBox').classList.add('hidden');
-        await loadSourceProviders();
-      } catch (err) {
-        showToast(`❌ ${err.message}`);
-      } finally {
-        btnCommitAdd.disabled = false;
-        btnCommitAdd.textContent = 'Save & Index Source';
+      else if (action === 'pl-page' || action === 'monitor-page') {
+        const page = Math.max(1, Number(target.dataset.page) || 1);
+        if (action === 'pl-page' && state.detail) { state.detail.filters.page = page; await loadChannels(); }
+        if (action === 'monitor-page') { state.monitor.page = page; await loadMonitor(); }
       }
-    });
-  }
-  const btnSyncAll = document.getElementById('btnSyncAllProviders');
-  if (btnSyncAll) {
-    btnSyncAll.addEventListener('click', async () => {
-      btnSyncAll.disabled = true;
-      btnSyncAll.textContent = '🔄 Syncing...';
-      try {
-        await api('/api/sources/providers/sync', { method: 'POST' });
-        showToast('🔄 Background sync started across all active platforms!');
-        setTimeout(loadSourceProviders, 2500);
-      } catch (err) {
-        showToast(`❌ ${err.message}`);
-      } finally {
-        setTimeout(() => {
-          btnSyncAll.disabled = false;
-          btnSyncAll.textContent = '🔄 Sync All Sources';
-        }, 1500);
-      }
-    });
-  }
-
-  document.querySelectorAll('[data-probe-source]').forEach((btn) => {
-    btn.addEventListener('click', () => probeSourceKind(btn.getAttribute('data-probe-source'), btn));
+    } catch (error) {
+      toast(error.message, 'error');
+    }
   });
 
-  document.getElementById('bulkSourceNamesInput').addEventListener('input', () => {
-    updateBulkSourceLineCounter('bulkSourceNamesInput', 'bulkSourceLineCount');
-  });
-
-  document.getElementById('btnLoadSampleBulkNames').addEventListener('click', () => {
-    document.getElementById('bulkSourceNamesInput').value = [
-      'BBC News',
-      'Sky News',
-      'Red Bull TV',
-      'Bloomberg TV',
-      'CBS News',
-      'ABC News Live',
-      'NASA TV Public',
-      'DW English',
-      'Al Jazeera English',
-      'France 24 English',
-      'NHK World Japan',
-      'Euronews English',
-    ].join('\n');
-    updateBulkSourceLineCounter('bulkSourceNamesInput', 'bulkSourceLineCount');
-  });
-
-  document.getElementById('btnLoadBrokenIntoBulkNames').addEventListener('click', () => {
-    const broken = state.channels.filter((c) => c.status === 'offline' || c.status === 'warning');
-    if (broken.length === 0) {
-      showToast('No non-working channels in current playlist — loaded sample names instead');
-      document.getElementById('btnLoadSampleBulkNames').click();
+  document.addEventListener('click', (event) => {
+    const menuButton = event.target.closest('[data-menu]');
+    if (!menuButton) return;
+    event.preventDefault();
+    const id = menuButton.dataset.id;
+    if (menuButton.dataset.menu === 'playlist') {
+      const playlist = state.detail && state.detail.playlist.id === id ? state.detail.playlist
+        : state.playlists.find((item) => item.id === id);
+      if (playlist) openRowMenu(menuButton, openPlaylistMenu(playlist));
       return;
     }
-    document.getElementById('bulkSourceNamesInput').value = broken
-      .slice(0, 100)
-      .map((c) => c.name)
-      .join('\n');
-    updateBulkSourceLineCounter('bulkSourceNamesInput', 'bulkSourceLineCount');
-    showToast(`Loaded ${Math.min(broken.length, 100)} non-working channel names`);
-  });
-
-  document.getElementById('btnRunBulkSourceSearch').addEventListener('click', async () => {
-    const raw_text = document.getElementById('bulkSourceNamesInput').value.trim();
-    if (!raw_text) {
-      showToast('Enter at least 1 channel name (up to 100, one per line)');
+    if (menuButton.dataset.menu === 'category') {
+      const name = menuButton.dataset.name;
+      openRowMenu(menuButton, [
+        { label: 'Rename category', onSelect: () => renameCategory(name) },
+        'sep',
+        { label: 'Delete category', danger: true, onSelect: () => deleteCategory(name).catch((error) => toast(error.message, 'error')) }
+      ]);
       return;
     }
-    const country = document.getElementById('bulkSourceCountryFilter') ? document.getElementById('bulkSourceCountryFilter').value : '';
-    const strict = document.getElementById('bulkSourceStrictMode') ? document.getElementById('bulkSourceStrictMode').checked : true;
-    const probe_live = document.getElementById('bulkSourceProbeLive').checked;
-    const include_web = document.getElementById('bulkSourceIncludeWeb') ? document.getElementById('bulkSourceIncludeWeb').checked : true;
-    const include_yt = document.getElementById('bulkSourceIncludeYoutube') ? document.getElementById('bulkSourceIncludeYoutube').checked : true;
-    const include_rutube = document.getElementById('bulkSourceIncludeRutube') ? document.getElementById('bulkSourceIncludeRutube').checked : true;
-    const include_televizo = document.getElementById('bulkSourceIncludeTelevizo') ? document.getElementById('bulkSourceIncludeTelevizo').checked : true;
-    const include_smotret = document.getElementById('bulkSourceIncludeSmotret') ? document.getElementById('bulkSourceIncludeSmotret').checked : true;
-    const btn = document.getElementById('btnRunBulkSourceSearch');
-    btn.disabled = true;
-    btn.textContent = '🔎 Searching & Probing (≤100)...';
-    startProgressPolling('bulk_search');
-
-    try {
-      const res = await api('/api/sources/bulk-search', {
-        method: 'POST',
-        body: JSON.stringify({ raw_text, probe_live, include_web, include_yt, include_rutube, include_televizo, include_smotret, country, strict }),
-      });
-      stopProgressPolling();
-      state.bulkSourceMainResults = res.results || [];
-      renderBulkSourceResultsTable(state.bulkSourceMainResults, 'bulkSourceResultsWrap');
-      document.getElementById('btnImportBulkFoundSources').classList.toggle(
-        'hidden',
-        res.found_count === 0
-      );
-      showToast(
-        `🔎 Matched ${res.found_count}/${res.total_requested} channels (${res.online_count} online)!`
-      );
-    } catch (err) {
-      showToast(`❌ ${err.message}`);
-    } finally {
-      btn.disabled = false;
-      btn.textContent = '🔎 Find Sources for List (≤100)';
-    }
-  });
-
-  document.getElementById('btnImportBulkFoundSources').addEventListener('click', async () => {
-    const onlyOnline = document.getElementById('bulkSourceOnlyOnline').checked;
-    const skipDups = document.getElementById('bulkSourceSkipDups').checked;
-    const targetCat = document.getElementById('bulkSourceTargetCategory').value.trim();
-
-    const toImport = state.bulkSourceMainResults
-      .filter((r) => r.found && r.url && (!onlyOnline || r.status === 'online'))
-      .map((r) => ({
-        name: r.requested_name || r.name,
-        url: r.url,
-        logo: r.logo,
-        category: targetCat || r.category || 'Live TV',
-        tvg_id: r.tvg_id,
-        status: r.status,
-        latency_ms: r.latency_ms,
-      }));
-
-    if (toImport.length === 0) {
-      showToast('⚠️ No matching channels to import');
+    if (menuButton.dataset.menu === 'channel') {
+      const channel = state.detail && state.detail.channels.items.find((item) => item.id === id);
+      if (!channel) return;
+      openRowMenu(menuButton, [
+        { label: 'Preview stream', onSelect: async () => { try { await loadHls(); openPlayer(channel); } catch (error) { toast(error.message, 'error'); } } },
+        { label: 'Check now', onSelect: () => checkOneChannel(channel.id) },
+        { label: 'Edit channel', onSelect: () => openChannelPanel(channel, channel.playlist_id) },
+        { label: channel.enabled ? 'Disable channel' : 'Enable channel', onSelect: async () => {
+          try {
+            await api('/api/channels/' + encodeURIComponent(channel.id) + '/toggle', { method: 'POST', body: { enabled: !channel.enabled } });
+            toast(channel.enabled ? 'Channel disabled.' : 'Channel enabled.');
+            await loadDetail(channel.playlist_id);
+            drawDetail();
+          } catch (error) { toast(error.message, 'error'); }
+        } },
+        'sep',
+        { label: 'Delete channel', danger: true, onSelect: async () => {
+          const ok = await confirmDialog({ title: 'Delete channel', message: 'Delete "' + channel.name + '"?', confirmLabel: 'Delete channel' });
+          if (!ok) return;
+          try {
+            await api('/api/channels/' + encodeURIComponent(channel.id), { method: 'DELETE' });
+            toast('Channel deleted.');
+            await loadDetail(channel.playlist_id);
+            drawDetail();
+          } catch (error) { toast(error.message, 'error'); }
+        } }
+      ]);
       return;
     }
-
-    try {
-      const res = await api('/api/import/commit', {
-        method: 'POST',
-        body: JSON.stringify({
-          playlist_id: state.currentPlaylistId,
-          channels: toImport,
-          deduplicate_urls: skipDups,
-          deduplicate_internal: true,
-        }),
-      });
-      showToast(`🎉 Added ${res.inserted} channel(s) from your name list!`);
-      closeModal('sourceFinderModal');
-      await loadPlaylists(state.currentPlaylistId);
-    } catch (err) {
-      showToast(`❌ ${err.message}`);
-    }
-  });
-
-  // Single channel deep search listeners
-  document.getElementById('btnRunSourceFinder').addEventListener('click', runDedicatedSourceSearch);
-  document.getElementById('sourceFinderQuery').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') runDedicatedSourceSearch();
-  });
-  const sfCountryFilter = document.getElementById('sourceFinderCountryFilter');
-  if (sfCountryFilter) {
-    sfCountryFilter.addEventListener('change', () => {
-      if (document.getElementById('sourceFinderQuery').value.trim()) runDedicatedSourceSearch();
-    });
-  }
-  const sfStrictMode = document.getElementById('sourceFinderStrictMode');
-  if (sfStrictMode) {
-    sfStrictMode.addEventListener('change', () => {
-      if (document.getElementById('sourceFinderQuery').value.trim()) runDedicatedSourceSearch();
-    });
-  }
-  document.getElementById('btnClearReplaceMode').addEventListener('click', () => {
-    document.getElementById('sourceFinderReplaceChannelId').value = '';
-    document.getElementById('sourceFinderReplaceBanner').classList.add('hidden');
-  });
-  document.querySelectorAll('.source-preset-chip').forEach((chip) => {
-    chip.addEventListener('click', () => {
-      document.getElementById('sourceFinderQuery').value = chip.getAttribute('data-q');
-      runDedicatedSourceSearch();
-    });
-  });
-
-  // GitHub & Open-Web Stream Finder Listeners
-  const btnRunGh = document.getElementById('btnRunGithubRepoSearch');
-  if (btnRunGh) btnRunGh.addEventListener('click', () => runGithubRepoSearch());
-  const inputGhQuery = document.getElementById('githubRepoSearchQuery');
-  if (inputGhQuery) {
-    inputGhQuery.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') runGithubRepoSearch();
-    });
-  }
-  document.querySelectorAll('.gh-preset-chip').forEach((chip) => {
-    chip.addEventListener('click', () => {
-      runGithubRepoSearch(chip.getAttribute('data-q'));
-    });
-  });
-
-  // YouTube 24/7 Live Stream Detector Listeners
-  const btnRunYt = document.getElementById('btnRunYtLiveSearch');
-  if (btnRunYt) btnRunYt.addEventListener('click', () => runYoutubeLiveSearch());
-  const inputYtQuery = document.getElementById('ytLiveSearchQuery');
-  if (inputYtQuery) {
-    inputYtQuery.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') runYoutubeLiveSearch();
-    });
-  }
-  document.querySelectorAll('.yt-preset-chip').forEach((chip) => {
-    chip.addEventListener('click', () => {
-      runYoutubeLiveSearch(chip.getAttribute('data-q'));
-    });
-  });
-
-  // GitHub Preview Modal Action Listeners
-  const ghFilterInput = document.getElementById('githubPreviewFilterInput');
-  if (ghFilterInput) {
-    ghFilterInput.addEventListener('input', (e) => {
-      if (!state.githubPreviewData || !state.githubPreviewData.channels) return;
-      const q = e.target.value.toLowerCase().trim();
-      const filtered = state.githubPreviewData.channels.filter((c) => {
-        if (!q) return true;
-        return (
-          (c.name || '').toLowerCase().includes(q) ||
-          (c.category || '').toLowerCase().includes(q) ||
-          (c.url || '').toLowerCase().includes(q)
-        );
-      });
-      renderGithubPreviewChannelsTable(filtered);
-    });
-  }
-  const btnProbeGhPreview = document.getElementById('btnProbeGithubPreviewChannels');
-  if (btnProbeGhPreview) {
-    btnProbeGhPreview.addEventListener('click', probeGithubPreviewChannels);
-  }
-  const btnImportAllGh = document.getElementById('btnImportAllGithubPreview');
-  if (btnImportAllGh) {
-    btnImportAllGh.addEventListener('click', importAllGithubPreviewChannels);
-  }
-
-  // =========================================================================
-  // Non-Working Channels Center + Embedded 100-Channel Name List Source Finder
-  // =========================================================================
-
-  document.getElementById('btnOpenBrokenCenter').addEventListener('click', openBrokenChannelsCenter);
-  document.getElementById('statBrokenBadge').addEventListener('click', openBrokenChannelsCenter);
-  document.getElementById('btnOpenBrokenToolbar').addEventListener('click', openBrokenChannelsCenter);
-
-  document.getElementById('btnToggleBrokenBulkFinder').addEventListener('click', () => {
-    const box = document.getElementById('brokenBulkFinderBox');
-    box.classList.toggle('hidden');
-    if (!box.classList.contains('hidden')) {
-      populateBrokenBulkTextarea();
-    }
-  });
-
-  document.getElementById('brokenBulkNamesTextarea').addEventListener('input', () => {
-    updateBulkSourceLineCounter('brokenBulkNamesTextarea', 'brokenBulkLineCount');
-  });
-
-  document.getElementById('btnReloadBrokenNamesList').addEventListener('click', () => {
-    populateBrokenBulkTextarea();
-    showToast('🔄 Loaded up to 100 non-working channel names');
-  });
-
-  document.getElementById('btnRunBrokenBulkSearch').addEventListener('click', async () => {
-    const raw_text = document.getElementById('brokenBulkNamesTextarea').value.trim();
-    if (!raw_text) {
-      showToast('Enter or load up to 100 channel names first');
+    if (menuButton.dataset.menu === 'monitor-channel') {
+      const channel = (state.monitor.items || []).find((item) => item.id === id);
+      const items = [{ label: 'Check now', onSelect: () => checkOneChannel(id) }];
+      if (channel) {
+        items.unshift({ label: 'Preview stream', onSelect: async () => {
+          try { await loadHls(); openPlayer(channel); } catch (error) { toast(error.message, 'error'); }
+        } });
+        items.push({ label: 'Open playlist', onSelect: () => { if (channel.playlist_id) location.hash = '#/playlists/' + channel.playlist_id; } });
+      }
+      openRowMenu(menuButton, items);
       return;
     }
-
-    const btn = document.getElementById('btnRunBrokenBulkSearch');
-    btn.disabled = true;
-    btn.textContent = '🔎 Searching & Probing (≤100)...';
-
-    try {
-      // Match entered names against broken channel IDs if names match
-      const brokenList = (state.schedulerData?.broken_channels || []).filter(
-        (c) => !state.currentPlaylistId || c.playlist_id === state.currentPlaylistId
-      );
-      const brokenByName = new Map();
-      for (const b of brokenList) {
-        const key = b.name.trim().toLowerCase();
-        if (!brokenByName.has(key)) brokenByName.set(key, b);
-      }
-
-      const lines = raw_text
-        .split(/\r?\n/)
-        .map((s) => s.trim())
-        .filter(Boolean)
-        .slice(0, 100);
-
-      const queries = lines.map((line) => {
-        const hit = brokenByName.get(line.toLowerCase());
-        return hit
-          ? { id: hit.id, name: line, tvg_id: hit.tvg_id, category: hit.category }
-          : { id: '', name: line, tvg_id: '', category: 'Live TV' };
-      });
-
-      startProgressPolling('bulk_search');
-      const res = await api('/api/sources/bulk-search', {
-        method: 'POST',
-        body: JSON.stringify({ names: queries, probe_live: true, include_yt: true, include_rutube: true, include_televizo: true, include_web: true, strict: true }),
-      });
-      stopProgressPolling();
-
-      state.bulkSourceBrokenResults = res.results || [];
-      renderBulkSourceResultsTable(state.bulkSourceBrokenResults, 'brokenBulkResultsWrap');
-
-      const hasFound = res.found_count > 0;
-      document
-        .getElementById('btnApplyBrokenBulkReplacements')
-        .classList.toggle('hidden', !hasFound);
-      document.getElementById('btnAddBrokenBulkAsNew').classList.toggle('hidden', !hasFound);
-
-      showToast(
-        `🔎 Found ${res.found_count}/${res.total_requested} sources (${res.online_count} verified online)!`
-      );
-    } catch (err) {
-      showToast(`❌ ${err.message}`);
-    } finally {
-      btn.disabled = false;
-      btn.textContent = '🔎 Search & Probe Sources (≤100)';
+    if (menuButton.dataset.menu === 'source') {
+      const source = state.sources.find((item) => item.id === id);
+      if (!source) return;
+      openRowMenu(menuButton, [
+        { label: 'Sync into playlist', onSelect: async () => { await ensurePlaylists(); openSyncDialog(source); } },
+        { label: 'Edit source', onSelect: () => openSourceDialog(source) },
+        { label: source.enabled ? 'Disable source' : 'Enable source', onSelect: async () => {
+          try {
+            await api('/api/sources/' + encodeURIComponent(source.id), { method: 'PATCH', body: { enabled: !source.enabled } });
+            toast(source.enabled ? 'Source disabled.' : 'Source enabled.');
+            await renderSources(routeSeq);
+          } catch (error) { toast(error.message, 'error'); }
+        } },
+        'sep',
+        { label: 'Delete source', danger: true, onSelect: () => deleteSource(source).catch((error) => toast(error.message, 'error')) }
+      ]);
     }
   });
 
-  document.getElementById('btnApplyBrokenBulkReplacements').addEventListener('click', async () => {
-    const valid = state.bulkSourceBrokenResults.filter((r) => r.found && r.url && r.channel_id);
-    if (valid.length === 0) {
-      showToast('No existing broken channels matched — click "＋ Add Found as New Channels" instead');
-      return;
-    }
-    try {
-      const res = await api('/api/sources/bulk-apply', {
-        method: 'POST',
-        body: JSON.stringify({ replacements: valid }),
-      });
-      showToast(`🔄 Replaced stream URLs for ${res.updated} broken channel(s)!`);
-      await loadPlaylists(state.currentPlaylistId);
-      await refreshBrokenChannelsModal();
-    } catch (err) {
-      showToast(`❌ ${err.message}`);
-    }
-  });
-
-  document.getElementById('btnAddBrokenBulkAsNew').addEventListener('click', async () => {
-    const toAdd = state.bulkSourceBrokenResults
-      .filter((r) => r.found && r.url)
-      .map((r) => ({
-        name: r.requested_name || r.name,
-        url: r.url,
-        logo: r.logo,
-        category: r.category || 'Live TV',
-        tvg_id: r.tvg_id,
-        status: r.status,
-        latency_ms: r.latency_ms,
-      }));
-    if (toAdd.length === 0) return;
-    try {
-      const res = await api('/api/import/commit', {
-        method: 'POST',
-        body: JSON.stringify({
-          playlist_id: state.currentPlaylistId,
-          channels: toAdd,
-          deduplicate_urls: true,
-        }),
-      });
-      showToast(`＋ Added ${res.inserted} channel(s) to playlist!`);
-      await loadPlaylists(state.currentPlaylistId);
-      await refreshBrokenChannelsModal();
-    } catch (err) {
-      showToast(`❌ ${err.message}`);
-    }
-  });
-
-  document.getElementById('schedFrequencySelect').addEventListener('change', async (e) => {
-    try {
-      const checks_per_day = parseInt(e.target.value, 10);
-      await api('/api/scheduler/action', {
-        method: 'POST',
-        body: JSON.stringify({ action: 'configure', checks_per_day, enabled: true }),
-      });
-      showToast(`⏰ Scheduled automatic channel checks ${checks_per_day}x per day!`);
-      await refreshBrokenChannelsModal();
-    } catch (err) {
-      showToast(`❌ ${err.message}`);
-    }
-  });
-
-  document.getElementById('btnRunScheduledCheckNow').addEventListener('click', async () => {
-    const btn = document.getElementById('btnRunScheduledCheckNow');
-    btn.disabled = true;
-    btn.textContent = '🛡️ Running Fallback Guard...';
-    startProgressPolling('fallback_guard');
-    try {
-      const res = await api('/api/scheduler/action', {
-        method: 'POST',
-        body: JSON.stringify({ action: 'run_fallback_guard', playlist_id: state.currentPlaylistId }),
-      });
-      stopProgressPolling();
-      const summary = res.summary || {};
-      showToast(
-        `🛡️ Fallback Guard: ${summary.online || 0} online, ${summary.failovers || 0} auto-failovers performed!`
-      );
-      await loadPlaylists(state.currentPlaylistId);
-      await refreshBrokenChannelsModal();
-    } catch (err) {
-      showToast(`❌ ${err.message}`);
-    } finally {
-      btn.disabled = false;
-      btn.textContent = '🛡️ Run Fallback Guard Now';
-    }
-  });
-
-  const btnBrokenTelevizo = document.getElementById('btnBrokenSyncTelevizo');
-  if (btnBrokenTelevizo) {
-    btnBrokenTelevizo.addEventListener('click', () => syncTelevizoPlaylist(btnBrokenTelevizo));
+  async function ensurePlaylists() {
+    if (!state.playlists.length) state.playlists = (await api('/api/playlists')).items;
   }
 
-  const btnPopAll = document.getElementById('btnAutoPopulateAllBackups');
-  if (btnPopAll) {
-    btnPopAll.addEventListener('click', async () => {
-      if (!state.currentPlaylistId) {
-        showToast('Select a playlist first');
-        return;
-      }
-      btnPopAll.disabled = true;
-      btnPopAll.textContent = '⚡ Finding Backups (3-4/ch)...';
-      try {
-        const res = await api(`/api/playlists/${state.currentPlaylistId}/auto-populate-backups`, {
-          method: 'POST',
-        });
-        showToast(
-          `🛡️ Auto-populated backups! Updated ${res.updated_channels} channels with ${res.total_backups_found} backup sources total.`
-        );
-        await loadPlaylists(state.currentPlaylistId);
-        await refreshBrokenChannelsModal();
-      } catch (err) {
-        showToast(`❌ ${err.message}`);
-      } finally {
-        btnPopAll.disabled = false;
-        btnPopAll.textContent = '⚡ Auto-Populate Backups (3-4 Sources)';
-      }
-    });
-  }
-
-  document.getElementById('btnAutoHealAllBroken').addEventListener('click', async () => {
-    const btn = document.getElementById('btnAutoHealAllBroken');
-    btn.disabled = true;
-    btn.textContent = '🩹 Healing (≤100)...';
-    try {
-      const res = await api('/api/scheduler/action', {
-        method: 'POST',
-        body: JSON.stringify({ action: 'auto_heal_broken', playlist_id: state.currentPlaylistId }),
-      });
-      showToast(
-        `🩹 Auto-healed ${res.healed} of ${res.total_broken} broken channel(s) with verified live sources!`
-      );
-      await loadPlaylists(state.currentPlaylistId);
-      await refreshBrokenChannelsModal();
-    } catch (err) {
-      showToast(`❌ ${err.message}`);
-    } finally {
-      btn.disabled = false;
-      btn.textContent = '🩹 Auto-Heal Broken (≤100)';
-    }
-  });
-
-  document.getElementById('btnDeleteAllBroken').addEventListener('click', async () => {
-    const brokenIds = state.channels
-      .filter((c) => c.status === 'offline' || c.status === 'warning')
-      .map((c) => c.id);
-    if (brokenIds.length === 0) {
-      showToast('No broken channels in this playlist');
-      return;
-    }
-    if (!confirm(`Delete all ${brokenIds.length} non-working channel(s) from this playlist?`)) return;
-    try {
-      await api(`/api/playlists/${state.currentPlaylistId}/channels/bulk-delete`, {
-        method: 'POST',
-        body: JSON.stringify({ ids: brokenIds }),
-      });
-      showToast(`🗑️ Deleted ${brokenIds.length} non-working channel(s)`);
-      await loadPlaylists(state.currentPlaylistId);
-      await refreshBrokenChannelsModal();
-    } catch (err) {
-      showToast(`❌ ${err.message}`);
-    }
-  });
-
-  // Export .M3U & .M3U8
-  document.getElementById('btnExportM3u').addEventListener('click', () => {
-    if (!state.currentPlaylistId) return;
-    window.location.href = `/m3u/${state.currentPlaylistId}.m3u?download=1`;
-    showToast('⬇ Downloading .m3u playlist...');
-  });
-  document.getElementById('btnExportM3u8').addEventListener('click', () => {
-    if (!state.currentPlaylistId) return;
-    window.location.href = `/m3u/${state.currentPlaylistId}.m3u8?download=1`;
-    showToast('⬇ Downloading .m3u8 playlist...');
-  });
-
-  // Raw M3U Code Modal
-  document.getElementById('btnPreviewRawM3u').addEventListener('click', async () => {
-    if (!state.currentPlaylistId) return;
-    const res = await fetch(`/m3u/${state.currentPlaylistId}.m3u`);
-    const text = await res.text();
-    document.getElementById('rawM3uTextarea').value = text;
-    openModal('rawM3uModal');
-  });
-  document.getElementById('btnCopyRawM3u').addEventListener('click', () => {
-    navigator.clipboard.writeText(document.getElementById('rawM3uTextarea').value);
-    showToast('📋 Copied raw #EXTM3U playlist to clipboard!');
-  });
-
-  // Create / Rename / Duplicate / Delete Playlist
-  document.getElementById('btnNewPlaylist').addEventListener('click', () => {
-    document.getElementById('playlistModalTitle').textContent = '＋ Create New IPTV Playlist';
-    document.getElementById('plModalMode').value = 'create';
-    document.getElementById('plNameInput').value = '';
-    document.getElementById('plDescInput').value = '';
-    document.getElementById('plEpgInput').value = 'https://iptv-org.github.io/epg/guides/en.xml';
-    openModal('playlistModal');
-  });
-
-  document.getElementById('btnEditPlaylistMeta').addEventListener('click', () => {
-    if (!state.currentPlaylist) return;
-    document.getElementById('playlistModalTitle').textContent = '✏️ Rename Playlist & Settings';
-    document.getElementById('plModalMode').value = 'edit';
-    document.getElementById('plNameInput').value = state.currentPlaylist.name;
-    document.getElementById('plDescInput').value = state.currentPlaylist.description || '';
-    document.getElementById('plEpgInput').value = state.currentPlaylist.epg_url || '';
-    openModal('playlistModal');
-  });
-
-  document.getElementById('btnSavePlaylistMeta').addEventListener('click', async () => {
-    try {
-      const mode = document.getElementById('plModalMode').value;
-      const name = document.getElementById('plNameInput').value.trim() || 'Untitled Playlist';
-      const description = document.getElementById('plDescInput').value.trim();
-      const epg_url = document.getElementById('plEpgInput').value.trim();
-
-      if (mode === 'create') {
-        const res = await api('/api/playlists', {
-          method: 'POST',
-          body: JSON.stringify({ name, description, epg_url }),
-        });
-        closeModal('playlistModal');
-        showToast(`🎉 Created playlist "${name}"`);
-        await loadPlaylists(res.playlist.id);
-      } else {
-        await api(`/api/playlists/${state.currentPlaylistId}/update`, {
-          method: 'POST',
-          body: JSON.stringify({ name, description, epg_url }),
-        });
-        closeModal('playlistModal');
-        showToast(`✅ Updated playlist "${name}"`);
-        await loadPlaylists(state.currentPlaylistId);
-      }
-    } catch (err) {
-      showToast(`❌ ${err.message}`);
-    }
-  });
-
-  document.getElementById('btnDuplicatePlaylist').addEventListener('click', async () => {
-    if (!state.currentPlaylistId) return;
-    try {
-      const res = await api(`/api/playlists/${state.currentPlaylistId}/duplicate`, {
-        method: 'POST',
-      });
-      showToast(`📋 Duplicated playlist as "${res.playlist.name}"`);
-      await loadPlaylists(res.playlist.id);
-    } catch (err) {
-      showToast(`❌ ${err.message}`);
-    }
-  });
-
-  document.getElementById('btnDeletePlaylist').addEventListener('click', async () => {
-    if (!state.currentPlaylist) return;
-    if (state.playlists.length <= 1) {
-      showToast('⚠️ You must keep at least one playlist');
-      return;
-    }
-    if (!confirm(`Delete playlist "${state.currentPlaylist.name}" and all its channels?`)) return;
-    try {
-      await api(`/api/playlists/${state.currentPlaylistId}/delete`, { method: 'POST' });
-      showToast('🗑️ Playlist deleted');
-      state.currentPlaylistId = null;
-      await loadPlaylists();
-    } catch (err) {
-      showToast(`❌ ${err.message}`);
-    }
-  });
-
-  // Channel Modal Events
-  document.getElementById('btnAddChannel').addEventListener('click', openAddChannelModal);
-  document.getElementById('btnModalFindLogo').addEventListener('click', searchLogosInModal);
-  document.getElementById('btnModalFindSource').addEventListener('click', searchSourcesInsideChannelModal);
-  const btnModTelevizo = document.getElementById('btnModalTelevizoExtract');
-  if (btnModTelevizo) {
-    btnModTelevizo.addEventListener('click', extractTelevizoForModalChannel);
-  }
-  document.getElementById('btnCloseModalSources').addEventListener('click', () => {
-    document.getElementById('modalSourceCandidatesBox').classList.add('hidden');
-  });
-
-  document.getElementById('chLogo').addEventListener('input', (e) => {
-    document.getElementById('chLogoPreview').src =
-      e.target.value.trim() || makeFallbackLogo(document.getElementById('chName').value);
-  });
-  document.getElementById('btnTestInModal').addEventListener('click', () => {
-    const url = document.getElementById('chUrl').value.trim();
-    const name = document.getElementById('chName').value.trim() || 'Test Channel';
-    if (!url) {
-      showToast('Enter a stream URL first');
-      return;
-    }
-    playStreamUrl(name, url);
-  });
-
-  const btnAutoFindBackups = document.getElementById('btnAutoFindChannelBackups');
-  if (btnAutoFindBackups) {
-    btnAutoFindBackups.addEventListener('click', async () => {
-      const channelId = document.getElementById('chId').value;
-      if (!channelId) {
-        showToast('Save channel first before finding backups');
-        return;
-      }
-      btnAutoFindBackups.disabled = true;
-      btnAutoFindBackups.textContent = '⏳ Finding 3-4 Backups...';
-      try {
-        const res = await api(`/api/channels/${encodeURIComponent(channelId)}/auto-backups`, {
-          method: 'POST',
-        });
-        const count = res.total_backups ?? (res.sources ? res.sources.length : 0);
-        showToast(`🛡️ Stored ${count} backup source(s) for channel!`);
-        await loadChannelBackupSources(channelId);
-        await loadPlaylists(state.currentPlaylistId);
-      } catch (err) {
-        showToast(`❌ ${err.message}`);
-      } finally {
-        btnAutoFindBackups.disabled = false;
-        btnAutoFindBackups.textContent = '⚡ Auto-Find 3-4 Backups';
-      }
-    });
-  }
-
-  const btnAddManual = document.getElementById('btnAddManualBackupSource');
-  if (btnAddManual) {
-    btnAddManual.addEventListener('click', async () => {
-      const channelId = document.getElementById('chId').value;
-      const urlInput = document.getElementById('newBackupUrlInput');
-      const url = (urlInput?.value || '').trim();
-      if (!channelId) {
-        showToast('Save channel first before adding backups');
-        return;
-      }
-      if (!url.startsWith('http')) {
-        showToast('Please enter a valid stream URL starting with http:// or https://');
-        return;
-      }
-      btnAddManual.disabled = true;
-      try {
-        await api(`/api/channels/${encodeURIComponent(channelId)}/sources`, {
-          method: 'POST',
-          body: JSON.stringify({ url, source_name: 'Manual Backup' }),
-        });
-        showToast('✅ Added manual backup source!');
-        if (urlInput) urlInput.value = '';
-        await loadChannelBackupSources(channelId);
-        await loadPlaylists(state.currentPlaylistId);
-      } catch (err) {
-        showToast(`❌ ${err.message}`);
-      } finally {
-        btnAddManual.disabled = false;
-      }
-    });
-  }
-
-  document.getElementById('btnSaveChannel').addEventListener('click', async () => {
-    const id = document.getElementById('chId').value;
-    const payload = {
-      id,
-      name: document.getElementById('chName').value.trim() || 'Untitled Channel',
-      category: document.getElementById('chCategory').value.trim() || 'Uncategorized',
-      url: document.getElementById('chUrl').value.trim(),
-      logo: document.getElementById('chLogo').value.trim(),
-      tvg_id: document.getElementById('chTvgId').value.trim(),
-      tvg_name: document.getElementById('chTvgName').value.trim(),
-      chno: document.getElementById('chNumber').value.trim(),
-      user_agent: document.getElementById('chUserAgent').value.trim(),
-      referrer: document.getElementById('chReferrer').value.trim(),
-    };
-    if (!payload.url) {
-      showToast('⚠️ Please provide a stream URL (.m3u8 / http)');
-      return;
-    }
-
-    try {
-      if (id) {
-        await api(`/api/playlists/${state.currentPlaylistId}/channels/update`, {
-          method: 'POST',
-          body: JSON.stringify(payload),
-        });
-        showToast(`✅ Saved changes to "${payload.name}"`);
-      } else {
-        await api(`/api/playlists/${state.currentPlaylistId}/channels/add`, {
-          method: 'POST',
-          body: JSON.stringify(payload),
-        });
-        showToast(`＋ Added "${payload.name}" to playlist`);
-      }
-      closeModal('channelModal');
-      await loadPlaylists(state.currentPlaylistId);
-    } catch (err) {
-      showToast(`❌ ${err.message}`);
-    }
-  });
-
-  // =========================================================================
-  // 4. 🔐 IPTV Xtream Codes Login Bulk Importer Events
-  // =========================================================================
-
-  document.getElementById('btnOpenXtreamImport').addEventListener('click', () => {
-    openModal('xtreamModal');
-  });
-
-  document.getElementById('btnLoadDemoXtream').addEventListener('click', () => {
-    document.getElementById('xtreamServerUrl').value = 'demo.xtream.local';
-    document.getElementById('xtreamUsername').value = 'vip_streamforge';
-    document.getElementById('xtreamPassword').value = 'demo1234';
-    document.getElementById('btnConnectXtream').click();
-  });
-
-  document.getElementById('btnConnectXtream').addEventListener('click', async () => {
-    const server_url = document.getElementById('xtreamServerUrl').value.trim();
-    const username = document.getElementById('xtreamUsername').value.trim();
-    const password = document.getElementById('xtreamPassword').value.trim();
-
-    if (!server_url) {
-      showToast('Enter Xtream Server URL (or click Load Demo Xtream Server)');
-      return;
-    }
-
-    const btn = document.getElementById('btnConnectXtream');
-    btn.disabled = true;
-    btn.textContent = '🔌 Connecting to Xtream API...';
-
-    try {
-      const res = await api('/api/xtream/inspect', {
-        method: 'POST',
-        body: JSON.stringify({
-          server_url,
-          username,
-          password,
-          playlist_id: state.currentPlaylistId,
-        }),
-      });
-
-      state.xtreamChannels = res.channels || [];
-      const dup = res.duplicate_summary || {};
-      const acc = res.account || {};
-
-      document.getElementById('xtreamAnalysisPanel').classList.remove('hidden');
-      document.getElementById('btnProbeXtreamChannels').classList.remove('hidden');
-
-      document.getElementById('xtreamAccountBadge').textContent =
-        `Account: ${acc.status || 'Active'} (${acc.username || 'User'})`;
-      document.getElementById('xtreamTotalBadge').textContent = `${dup.total || 0} Total Fetched`;
-      document.getElementById('xtreamUniqueBadge').textContent = `${dup.unique_count || 0} Unique New`;
-      document.getElementById('xtreamDupPlaylistBadge').textContent =
-        `${dup.dup_in_playlist || 0} Already in Current Playlist`;
-      document.getElementById('xtreamDupInternalBadge').textContent =
-        `${dup.dup_in_new_list || 0} Duplicates in Imported List`;
-
-      const grid = document.getElementById('xtreamCategoriesGrid');
-      grid.innerHTML = (res.categories || [])
-        .map(
-          (c) => `
-          <label class="import-cat-chip">
-            <input type="checkbox" class="xtream-cat-check" value="${escapeHtml(c.name)}" checked />
-            <span>${escapeHtml(c.name)} (${c.count})</span>
-          </label>
-        `
-        )
-        .join('');
-
-      renderUploadVerificationTable(state.xtreamChannels, 'xtreamPreviewTableWrap');
-      showToast(`🔐 Connected! Fetched ${state.xtreamChannels.length} channels.`);
-    } catch (err) {
-      showToast(`❌ ${err.message}`);
-    } finally {
-      btn.disabled = false;
-      btn.textContent = '🔌 Login & Fetch Xtream Channels';
-    }
-  });
-
-  document.getElementById('btnProbeXtreamChannels').addEventListener('click', async () => {
-    await probeCandidateBatch(state.xtreamChannels, 'xtreamPreviewTableWrap');
-  });
-
-  document.getElementById('btnXtreamSelectAllCats').addEventListener('click', () => {
-    document.querySelectorAll('.xtream-cat-check').forEach((c) => (c.checked = true));
-  });
-  document.getElementById('btnXtreamClearCats').addEventListener('click', () => {
-    document.querySelectorAll('.xtream-cat-check').forEach((c) => (c.checked = false));
-  });
-
-  document.getElementById('btnCommitXtreamImport').addEventListener('click', async () => {
-    if (state.xtreamChannels.length === 0) {
-      showToast('Connect & fetch Xtream channels first');
-      return;
-    }
-    const allowedCats = new Set(
-      Array.from(document.querySelectorAll('.xtream-cat-check:checked')).map((c) => c.value)
-    );
-    const selectedChannels = state.xtreamChannels.filter((c) =>
-      allowedCats.has(c.category || 'Uncategorized')
-    );
-
-    const btn = document.getElementById('btnCommitXtreamImport');
-    btn.disabled = true;
-    btn.textContent = '📥 Checking & Importing Xtream Channels...';
-
-    try {
-      const res = await api('/api/import/commit', {
-        method: 'POST',
-        body: JSON.stringify({
-          playlist_id: state.currentPlaylistId,
-          channels: selectedChannels,
-          deduplicate_urls: document.getElementById('xtreamSkipPlaylistDups').checked,
-          deduplicate_internal: document.getElementById('xtreamSkipInternalDups').checked,
-          deduplicate_by_name: document.getElementById('xtreamDedupByName').checked,
-          check_streams_on_upload: document.getElementById('xtreamCheckOnUpload').checked,
-          only_import_working: document.getElementById('xtreamOnlyWorking').checked,
-          auto_find_logos: true,
-        }),
-      });
-      closeModal('xtreamModal');
-      showToast(
-        `🎉 Imported ${res.inserted} Xtream channel(s) (${res.skipped_existing} in-playlist dups, ${res.skipped_internal} internal dups, ${res.skipped_offline} offline skipped)!`
-      );
-      await loadPlaylists(state.currentPlaylistId);
-    } catch (err) {
-      showToast(`❌ ${err.message}`);
-    } finally {
-      btn.disabled = false;
-      btn.textContent = '📥 Import Xtream Channels';
-    }
-  });
-
-  // =========================================================================
-  // 5. Bulk .m3u8 Implant Modal
-  // =========================================================================
-
-  document.getElementById('btnBulkImplant').addEventListener('click', () => {
-    if (state.selectedCategory !== 'ALL') {
-      document.getElementById('implantCategory').value = state.selectedCategory;
-    }
-    document.getElementById('implantCheckResultsWrap').classList.add('hidden');
-    openModal('bulkImplantModal');
-  });
-
-  document.getElementById('btnLoadSampleImplant').addEventListener('click', () => {
-    document.getElementById('implantTextarea').value = [
-      'BBC News | https://vs-hls-push-ww-live.akamaized.net/x=4/i=urn:bbc:pips:service:bbc_news_channel_hd/t=3840/v=pv14/b=5070016/main.m3u8 | News',
-      'Sky News International | https://skynews2-plutolive-vo.akamaized.net/cdnhls/2112/master.m3u8 | News',
-      'Bloomberg TV | https://liveproduseast.global.ssl.fastly.net/us/Channel-USTV-AWS-virginia-1/Source-USTV-1000-1_live.m3u8 | Business',
-      'CBS News 24/7 | https://cbsn-us.cbsnstream.cbsnews.com/out/v1/55a8648e8f134e82a470f83d562deeca/master.m3u8 | News',
-      'Dead Test Stream | https://dead-link.example.invalid/live/broken.m3u8 | Test',
-    ].join('\n');
-  });
-
-  document.getElementById('btnVerifyImplantPreview').addEventListener('click', async () => {
-    const raw = document.getElementById('implantTextarea').value.trim();
-    if (!raw) {
-      showToast('Paste .m3u8 links first');
-      return;
-    }
-    try {
-      const default_category = document.getElementById('implantCategory').value.trim() || 'Implanted';
-      const preview = await api('/api/import/preview', {
-        method: 'POST',
-        body: JSON.stringify({
-          content: raw,
-          default_category,
-          playlist_id: state.currentPlaylistId,
-        }),
-      });
-      state.implantPreviewChannels = preview.channels || [];
-      await probeCandidateBatch(state.implantPreviewChannels, 'implantCheckResultsWrap');
-    } catch (err) {
-      showToast(`❌ ${err.message}`);
-    }
-  });
-
-  document.getElementById('btnCommitImplant').addEventListener('click', async () => {
-    const raw = document.getElementById('implantTextarea').value.trim();
-    if (!raw) {
-      showToast('Paste at least one .m3u8 URL or channel line');
-      return;
-    }
-    const default_category = document.getElementById('implantCategory').value.trim() || 'Implanted';
-    const btn = document.getElementById('btnCommitImplant');
-    btn.disabled = true;
-    btn.textContent = '⚡ Checking & Implanting Channels...';
-    try {
-      const res = await api('/api/import/commit', {
-        method: 'POST',
-        body: JSON.stringify({
-          playlist_id: state.currentPlaylistId,
-          raw_content: raw,
-          default_category,
-          auto_find_logos: document.getElementById('implantAutoLogos').checked,
-          deduplicate_urls: document.getElementById('implantDeduplicate').checked,
-          deduplicate_internal: document.getElementById('implantDeduplicate').checked,
-          check_streams_on_upload: document.getElementById('implantCheckStreams').checked,
-          only_import_working: document.getElementById('implantOnlyWorking').checked,
-        }),
-      });
-      closeModal('bulkImplantModal');
-      document.getElementById('implantTextarea').value = '';
-      showToast(
-        `⚡ Implanted ${res.inserted} channel(s) (${res.online_count} online, ${res.skipped} dups skipped, ${res.skipped_offline} dead skipped)!`
-      );
-      await loadPlaylists(state.currentPlaylistId);
-    } catch (err) {
-      showToast(`❌ ${err.message}`);
-    } finally {
-      btn.disabled = false;
-      btn.textContent = '⚡ Check & Implant Channels Now';
-    }
-  });
-
-  // =========================================================================
-  // 6. Auto-Import M3U Modal
-  // =========================================================================
-
-  document.getElementById('btnImportM3u').addEventListener('click', () => {
-    state.importPreviewChannels = [];
-    document.getElementById('importPreviewBox').classList.add('hidden');
-    document.getElementById('importChannelCheckWrap').classList.add('hidden');
-    openModal('importM3uModal');
-  });
-
-  document.querySelectorAll('#importM3uModal .tab-btn').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      document.querySelectorAll('#importM3uModal .tab-btn').forEach((b) => b.classList.remove('active'));
-      btn.classList.add('active');
-      const tab = btn.getAttribute('data-tab');
-      document.getElementById('importTabUrl').classList.toggle('hidden', tab !== 'url');
-      document.getElementById('importTabFile').classList.toggle('hidden', tab !== 'file');
-      document.getElementById('importTabRaw').classList.toggle('hidden', tab !== 'raw');
-    });
-  });
-
-  document.querySelectorAll('.preset-chip:not(.source-preset-chip)').forEach((chip) => {
-    chip.addEventListener('click', () => {
-      document.getElementById('importRemoteUrl').value = chip.getAttribute('data-url');
-      document.getElementById('btnFetchRemotePreview').click();
-    });
-  });
-
-  document.getElementById('importDestinationMode').addEventListener('change', (e) => {
-    document
-      .getElementById('newPlaylistNameGroup')
-      .classList.toggle('hidden', e.target.value !== 'new');
-  });
-
-  async function runImportPreview(payload) {
-    try {
-      showToast('🔍 Analyzing M3U playlist & duplicates...');
-      const res = await api('/api/import/preview', {
-        method: 'POST',
-        body: JSON.stringify({ ...payload, playlist_id: state.currentPlaylistId }),
-      });
-      state.importPreviewChannels = res.channels || [];
-      const dup = res.duplicate_summary || {};
-      const box = document.getElementById('importPreviewBox');
-      box.classList.remove('hidden');
-      document.getElementById('importPreviewSummary').textContent =
-        `Found ${res.total_channels} channels across ${res.categories.length} categories`;
-
-      document.getElementById('importDupBadges').innerHTML = `
-        <span class="badge badge-cyan">${dup.unique_count || 0} Unique New</span>
-        <span class="badge badge-amber">${dup.dup_in_playlist || 0} Already in Current Playlist</span>
-        <span class="badge badge-violet">${dup.dup_in_new_list || 0} Duplicates in Imported List</span>
-      `;
-
-      const grid = document.getElementById('importCategoriesGrid');
-      grid.innerHTML = res.categories
-        .map(
-          (c) => `
-          <label class="import-cat-chip">
-            <input type="checkbox" class="import-cat-check" value="${escapeHtml(c.name)}" checked />
-            <span>${escapeHtml(c.name)} (${c.count})</span>
-          </label>
-        `
-        )
-        .join('');
-    } catch (err) {
-      showToast(`❌ ${err.message}`);
-    }
-  }
-
-  document.getElementById('btnProbeM3uPreview').addEventListener('click', async () => {
-    await probeCandidateBatch(state.importPreviewChannels, 'importChannelCheckWrap');
-  });
-
-  document.getElementById('btnFetchRemotePreview').addEventListener('click', () => {
-    const url = document.getElementById('importRemoteUrl').value.trim();
-    if (!url) {
-      showToast('Enter a remote M3U URL');
-      return;
-    }
-    runImportPreview({ url });
-  });
-
-  document.getElementById('importFileInput').addEventListener('change', async (e) => {
-    const file = e.target.files[0];
-    if (!file) return;
-    document.getElementById('selectedFileName').textContent = `Selected: ${file.name}`;
-    const text = await file.text();
-    runImportPreview({ content: text });
-  });
-
-  document.getElementById('btnParseRawPreview').addEventListener('click', () => {
-    const text = document.getElementById('importRawContent').value.trim();
-    if (!text) return;
-    runImportPreview({ content: text });
-  });
-
-  document.getElementById('btnSelectAllImportCats').addEventListener('click', () => {
-    document.querySelectorAll('.import-cat-check').forEach((c) => (c.checked = true));
-  });
-  document.getElementById('btnDeselectAllImportCats').addEventListener('click', () => {
-    document.querySelectorAll('.import-cat-check').forEach((c) => (c.checked = false));
-  });
-
-  document.getElementById('btnExecuteImport').addEventListener('click', async () => {
-    let channelsToImport = state.importPreviewChannels;
-
-    try {
-      if (channelsToImport.length === 0) {
-        const rawText = document.getElementById('importRawContent').value.trim();
-        const remoteUrl = document.getElementById('importRemoteUrl').value.trim();
-        if (rawText) {
-          const p = await api('/api/import/preview', {
-            method: 'POST',
-            body: JSON.stringify({ content: rawText, playlist_id: state.currentPlaylistId }),
-          });
-          channelsToImport = p.channels || [];
-        } else if (remoteUrl) {
-          const p = await api('/api/import/preview', {
-            method: 'POST',
-            body: JSON.stringify({ url: remoteUrl, playlist_id: state.currentPlaylistId }),
-          });
-          channelsToImport = p.channels || [];
-        }
-      } else {
-        const allowedCats = new Set(
-          Array.from(document.querySelectorAll('.import-cat-check:checked')).map((c) => c.value)
-        );
-        channelsToImport = channelsToImport.filter((ch) =>
-          allowedCats.has(ch.category || 'Uncategorized')
-        );
-      }
-
-      if (channelsToImport.length === 0) {
-        showToast('⚠️ No channels selected to import');
-        return;
-      }
-
-      const destMode = document.getElementById('importDestinationMode').value;
-      const newName =
-        destMode === 'new'
-          ? document.getElementById('importNewPlaylistName').value.trim() || 'Imported M3U Playlist'
-          : '';
-
-      const btn = document.getElementById('btnExecuteImport');
-      btn.disabled = true;
-      btn.textContent = `📥 Checking & Importing ${channelsToImport.length} channels...`;
-
-      try {
-        const res = await api('/api/import/commit', {
-          method: 'POST',
-          body: JSON.stringify({
-            playlist_id: state.currentPlaylistId,
-            new_playlist_name: newName,
-            channels: channelsToImport.slice(0, 1500),
-            auto_find_logos: document.getElementById('importAutoLogos').checked,
-            deduplicate_urls: document.getElementById('importDeduplicate').checked,
-            deduplicate_internal: document.getElementById('importDeduplicate').checked,
-            check_streams_on_upload: document.getElementById('importCheckOnUpload').checked,
-            only_import_working: document.getElementById('importOnlyWorking').checked,
-          }),
-        });
-        closeModal('importM3uModal');
-        showToast(
-          `🎉 Imported ${res.inserted} channels (${res.skipped} duplicates & ${res.skipped_offline} offline skipped)!`
-        );
-        await loadPlaylists(res.playlist_id);
-      } finally {
-        btn.disabled = false;
-        btn.textContent = '📥 Import Selected Channels';
-      }
-    } catch (err) {
-      showToast(`❌ ${err.message}`);
-    }
-  });
-
-  // Bulk Auto Logo Finder on Toolbar
-  document.getElementById('btnAutoFindAllLogos').addEventListener('click', async () => {
-    if (!state.currentPlaylistId) {
-      showToast('⚠️ Please select or create a playlist first');
-      return;
-    }
-    const btn = document.getElementById('btnAutoFindAllLogos');
-    btn.disabled = true;
-    btn.innerHTML = '<span>⏳ Finding Logos...</span>';
-    try {
-      showToast('✨ Scanning playlist channels & matching official logos...');
-      const res = await api(`/api/playlists/${state.currentPlaylistId}/channels/auto-logos`, {
-        method: 'POST',
-        body: JSON.stringify({ overwrite: false, include_generated: true }),
-      });
-      if (res.total_updated === 0) {
-        showToast('ℹ️ All channels already have logos! Use bulk select to overwrite specific channels.');
-      } else {
-        showToast(
-          `✨ Updated ${res.total_updated} logos (${res.matched_real} official + ${res.matched_generated} studio badges)!`
-        );
-      }
-      await loadPlaylists(state.currentPlaylistId);
-    } catch (err) {
-      showToast(`❌ ${err.message}`);
-    } finally {
-      btn.disabled = false;
-      btn.innerHTML = '<span>✨ Auto Logos</span>';
-    }
-  });
-
-  // Sync Televizo Live Streams Toolbar Button
-  const btnLoadAllTelevizo = document.getElementById('btnLoadAllTelevizo');
-  if (btnLoadAllTelevizo) {
-    btnLoadAllTelevizo.addEventListener('click', async () => {
-      if (!state.currentPlaylistId) {
-        showToast('Select or create a playlist first');
-        return;
-      }
-      btnLoadAllTelevizo.disabled = true;
-      btnLoadAllTelevizo.textContent = '📡 Loading Televizo...';
-      try {
-        const res = await api('/api/televizo/import-all', {
-          method: 'POST',
-          body: JSON.stringify({ playlist_id: state.currentPlaylistId }),
-        });
-        showToast(`📡 ${res.message || `Loaded ${res.added} Televizo channels!`}`);
-        await loadPlaylists(state.currentPlaylistId);
-      } catch (err) {
-        showToast(`❌ Failed to load Televizo channels: ${err.message}`);
-      } finally {
-        btnLoadAllTelevizo.disabled = false;
-        btnLoadAllTelevizo.innerHTML = '<span>📡 Load All Televizo</span>';
-      }
-    });
-  }
-
-  const btnSyncTelevizo = document.getElementById('btnSyncTelevizoStreams');
-  if (btnSyncTelevizo) {
-    btnSyncTelevizo.addEventListener('click', () => syncTelevizoPlaylist(btnSyncTelevizo));
-  }
-
-  // Stream Health Checker on Toolbar
-  document.getElementById('btnCheckStreams').addEventListener('click', async () => {
-    if (!state.currentPlaylistId) return;
-    const btn = document.getElementById('btnCheckStreams');
-    btn.disabled = true;
-    btn.textContent = '🩺 Probing...';
-    try {
-      showToast('🩺 Probing visible stream URLs...');
-      const filteredIds = getFilteredChannels().slice(0, 60).map((c) => c.id);
-      const res = await api(`/api/playlists/${state.currentPlaylistId}/channels/check-streams`, {
-        method: 'POST',
-        body: JSON.stringify({ ids: filteredIds }),
-      });
-      const online = (res.results || []).filter((r) => r.status === 'online').length;
-      showToast(`🩺 Stream check complete: ${online}/${res.results.length} online!`);
-      await loadPlaylists(state.currentPlaylistId);
-    } catch (err) {
-      showToast(`❌ ${err.message}`);
-    } finally {
-      btn.disabled = false;
-      btn.textContent = '🩺 Check Streams';
-    }
-  });
-
-  // Category Manager & Smart Tools Modals
-  document.getElementById('btnManageCategories').addEventListener('click', openCategoryManager);
-  document.getElementById('btnSmartTools').addEventListener('click', () => openModal('smartToolsModal'));
-
-  document.getElementById('btnRunNameCleaner').addEventListener('click', async () => {
-    try {
-      const res = await api(`/api/playlists/${state.currentPlaylistId}/channels/clean-names`, {
-        method: 'POST',
-        body: JSON.stringify({
-          find_text: document.getElementById('cleanFindText').value,
-          replace_text: document.getElementById('cleanReplaceText').value,
-          strip_brackets: document.getElementById('cleanBrackets').checked,
-          strip_country_prefix: document.getElementById('cleanCountry').checked,
-          strip_quality_tags: document.getElementById('cleanQuality').checked,
-        }),
-      });
-      showToast(`✨ Cleaned ${res.updated} channel names!`);
-      await loadCurrentPlaylistDetails();
-    } catch (err) {
-      showToast(`❌ ${err.message}`);
-    }
-  });
-
-  document.getElementById('btnDedupByUrl').addEventListener('click', async () => {
-    try {
-      const res = await api(`/api/playlists/${state.currentPlaylistId}/channels/deduplicate`, {
-        method: 'POST',
-        body: JSON.stringify({ by: 'url' }),
-      });
-      showToast(`🛡️ Removed ${res.removed} duplicate stream URLs`);
-      await loadPlaylists(state.currentPlaylistId);
-    } catch (err) {
-      showToast(`❌ ${err.message}`);
-    }
-  });
-
-  document.getElementById('btnDedupByName').addEventListener('click', async () => {
-    try {
-      const res = await api(`/api/playlists/${state.currentPlaylistId}/channels/deduplicate`, {
-        method: 'POST',
-        body: JSON.stringify({ by: 'name' }),
-      });
-      showToast(`🛡️ Removed ${res.removed} duplicate channel names`);
-      await loadPlaylists(state.currentPlaylistId);
-    } catch (err) {
-      showToast(`❌ ${err.message}`);
-    }
-  });
-
-  document.getElementById('btnRunAutoNumber').addEventListener('click', async () => {
-    try {
-      const start = parseInt(document.getElementById('autoNumStart').value || '1', 10);
-      const sort_by = document.getElementById('autoNumSort').value;
-      const res = await api(`/api/playlists/${state.currentPlaylistId}/channels/auto-number`, {
-        method: 'POST',
-        body: JSON.stringify({ start, sort_by }),
-      });
-      closeModal('smartToolsModal');
-      showToast(`🔢 Numbered & sorted ${res.updated} channels!`);
-      await loadCurrentPlaylistDetails();
-    } catch (err) {
-      showToast(`❌ ${err.message}`);
-    }
-  });
-
-  // Bulk Selection Bar Actions
-  document.getElementById('selectAllCheckbox').addEventListener('change', (e) => {
-    toggleSelectAllFiltered(e.target.checked);
-  });
-
-  document.getElementById('btnBulkMoveCategory').addEventListener('click', async () => {
-    const newCat = prompt('Enter new Category / Group name for selected channels:', 'Sports');
-    if (!newCat) return;
-    try {
-      const ids = Array.from(state.selectedChannelIds);
-      await api(`/api/playlists/${state.currentPlaylistId}/channels/bulk-category`, {
-        method: 'POST',
-        body: JSON.stringify({ ids, category: newCat.trim() }),
-      });
-      showToast(`📁 Moved ${ids.length} channels to "${newCat.trim()}"`);
-      await loadCurrentPlaylistDetails();
-    } catch (err) {
-      showToast(`❌ ${err.message}`);
-    }
-  });
-
-  document.getElementById('btnBulkRemoveFromCategory').addEventListener('click', async () => {
-    try {
-      const ids = Array.from(state.selectedChannelIds);
-      await api(`/api/playlists/${state.currentPlaylistId}/channels/bulk-category`, {
-        method: 'POST',
-        body: JSON.stringify({ ids, category: 'Uncategorized' }),
-      });
-      showToast(`🏷️ Removed ${ids.length} channels from their category`);
-      await loadCurrentPlaylistDetails();
-    } catch (err) {
-      showToast(`❌ ${err.message}`);
-    }
-  });
-
-  document.getElementById('btnBulkAutoLogos').addEventListener('click', async () => {
-    const ids = Array.from(state.selectedChannelIds);
-    if (!state.currentPlaylistId) {
-      showToast('⚠️ Please select a playlist first');
-      return;
-    }
-    if (ids.length === 0) {
-      showToast('⚠️ Please select at least one channel first using the checkboxes');
-      return;
-    }
-    const btn = document.getElementById('btnBulkAutoLogos');
-    btn.disabled = true;
-    try {
-      showToast(`✨ Finding & assigning logos for ${ids.length} selected channels...`);
-      const res = await api(`/api/playlists/${state.currentPlaylistId}/channels/auto-logos`, {
-        method: 'POST',
-        body: JSON.stringify({ ids, overwrite: true, include_generated: true }),
-      });
-      showToast(`✨ Successfully updated ${res.total_updated} logos!`);
-      await loadPlaylists(state.currentPlaylistId);
-    } catch (err) {
-      showToast(`❌ ${err.message}`);
-    } finally {
-      btn.disabled = false;
-    }
-  });
-
-  document.getElementById('btnBulkCheckStatus').addEventListener('click', async () => {
-    try {
-      const ids = Array.from(state.selectedChannelIds);
-      showToast(`🩺 Checking ${ids.length} selected streams...`);
-      await api(`/api/playlists/${state.currentPlaylistId}/channels/check-streams`, {
-        method: 'POST',
-        body: JSON.stringify({ ids }),
-      });
-      showToast('🩺 Stream status updated!');
-      await loadPlaylists(state.currentPlaylistId);
-    } catch (err) {
-      showToast(`❌ ${err.message}`);
-    }
-  });
-
-  document.getElementById('btnBulkDeleteChannels').addEventListener('click', async () => {
-    const ids = Array.from(state.selectedChannelIds);
-    if (!confirm(`Remove ${ids.length} selected channel(s) from this playlist?`)) return;
-    try {
-      await api(`/api/playlists/${state.currentPlaylistId}/channels/bulk-delete`, {
-        method: 'POST',
-        body: JSON.stringify({ ids }),
-      });
-      state.selectedChannelIds.clear();
-      showToast(`🗑️ Removed ${ids.length} channels`);
-      await loadPlaylists(state.currentPlaylistId);
-    } catch (err) {
-      showToast(`❌ ${err.message}`);
-    }
-  });
-
-  // Toggle Live Player CORS Bypass Proxy Mode
-  const btnToggleProxy = document.getElementById('btnTogglePlayerProxy');
-  if (btnToggleProxy) {
-    btnToggleProxy.addEventListener('click', () => {
-      state.forceStreamProxy = !state.forceStreamProxy;
-      const toggleLabel = document.getElementById('proxyToggleState');
-      if (toggleLabel) {
-        toggleLabel.textContent = state.forceStreamProxy ? 'ON (Proxy)' : 'Auto';
-      }
-      showToast(
-        state.forceStreamProxy
-          ? '🛡️ CORS Bypass Proxy forced ON (Bypasses browser CORS)'
-          : '🛡️ CORS Proxy set to Auto (Automatic fallback on failure)'
-      );
-      const curUrl = document.getElementById('playerStreamUrl').value;
-      const curName = document.getElementById('playerChannelName').textContent;
-      if (curUrl) {
-        playStreamUrl(curName, curUrl, state.forceStreamProxy);
-      }
-    });
-  }
-
-  // Open 24/7 Cloud Host Modal
-  const btnCloud = document.getElementById('btnOpenCloudHostModal');
-  if (btnCloud) {
-    btnCloud.addEventListener('click', () => {
-      openModal('cloudHostModal');
-    });
-  }
-
-  // Close Live Player
-  document.getElementById('btnClosePlayer').addEventListener('click', () => {
-    const video = document.getElementById('hlsVideo');
-    video.pause();
-    video.removeAttribute('src');
-    if (state.hlsInstance) {
-      state.hlsInstance.destroy();
-      state.hlsInstance = null;
-    }
-    document.getElementById('livePlayerDock').classList.add('hidden');
-  });
-
-  const btnPlayerLoadUrl = document.getElementById('btnPlayerLoadUrl');
-  if (btnPlayerLoadUrl) {
-    btnPlayerLoadUrl.addEventListener('click', () => {
-      const raw = (document.getElementById('playerStreamUrl').value || '').trim();
-      if (!/^https?:\/\//i.test(raw)) {
-        showToast('❌ Enter an http(s) stream or player-page URL');
-        return;
-      }
-      playStreamUrl('Custom URL', raw);
-    });
-  }
-});
+  boot();
+})();

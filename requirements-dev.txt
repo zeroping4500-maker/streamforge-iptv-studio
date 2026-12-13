@@ -1,0 +1,8 @@
+-r requirements.txt
+
+# Test runner and a bundled PostgreSQL server for integration tests.
+pytest>=8.0
+pgserver>=0.1.4
+
+# Optional browser tests (install browsers with: playwright install chromium)
+playwright>=1.49

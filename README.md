@@ -1,36 +1,192 @@
-# ZEMYIPTV — Custom IPTV M3U / M3U8 Playlist Studio
+# ZEMYIPTV - IPTV playlist studio
 
-A self-hosted IPTV playlist creator, editor, and live M3U hosting server built with **Python 3** (zero external dependencies required — uses built-in `http.server`, `sqlite3`, and `concurrent.futures`) and a smooth dark-gradient web UI.
+A self-hosted manager for IPTV playlists. It imports M3U sources, keeps channel
+metadata, verifies that streams really play, and serves subscription URLs that
+work in TiviMate, VLC, Kodi and other IPTV players.
 
-## Quick Start
+The stack is intentionally small: Python 3 (standard-library HTTP server), Neon
+Postgres, Neon Auth and a static browser panel. No Node build, no queue, no
+extra service.
 
-```powershell
+## Features
+
+- **Playlists**: create, rename, duplicate and delete. Set an EPG URL. Every
+  playlist has a hosted subscription URL and a downloadable `.m3u` / `.m3u8`.
+- **Channel import**: M3U/M3U8 from a URL, a file or pasted text. Preview first,
+  pick categories, skip duplicates by stream URL. HTTP user-agent and referrer
+  headers are preserved.
+- **Channel management**: edit name, stream URL, logo, EPG id/name, channel
+  number, category and headers. Rename or delete categories. Search, filter and
+  sort large lists with server-side pagination. Select rows to check, enable,
+  disable or delete them in one request.
+- **Truthful stream checks**: a check only reports *online* when a media segment
+  is downloadable and looks like video. HTML error pages, 403s, empty manifests
+  and unresolvable hosts are reported as offline. Signed links that have expired
+  are reported as offline, and a stale check never claims a stream is live.
+- **Monitoring**: on-demand or scheduled checks with bounded concurrency, response
+  time, last error, health history and per-channel progress.
+- **Sources**: subscription URLs that can be synced into a playlist. A sync adds
+  new channels and refreshes changed URLs. A failed sync keeps the last stored
+  URL. Enabled sources refresh on a schedule.
+- **Administration**: Neon Auth email-code sign-in, server-side sessions,
+  admin allowlist, audit log, session limit and revocable share links.
+
+## Interface
+
+The panel is a compact dark admin app: fixed sidebar, 24 px content padding, the
+Inter/system font stack and one blue accent. Every colour is a token at the top
+of `static/styles.css` (`--bg`, `--sidebar`, `--surface`, `--accent`, status
+colours). There are no gradients, glass effects or decorative cards.
+
+A playlist opens with three tabs: **Channels**, **Categories** and **Playlist
+settings**. The channel table supports selection, bulk check/enable/disable/delete,
+search and filters. Editing opens a side panel; the stream preview opens on demand.
+The sidebar collapses on desktop and slides over the content on small screens.
+
+## Architecture
+
+| File | Role |
+| --- | --- |
+| `app.py` | HTTP server, routing, cookies/CSRF, HLS proxy, schedulers |
+| `services.py` | Playlist, channel, source, monitoring and job logic |
+| `db.py` | Connection pool, schema, additive migrations |
+| `auth.py` | Neon Auth proxy, token verification, sessions, permissions |
+| `net.py` | SSRF-guarded fetching and truthful stream probing |
+| `m3u.py` | M3U parsing, deduplication and export |
+| `liveness.py` | Signed-link expiry and status freshness rules |
+| `static/` | Single-page panel: `index.html`, `app.js`, `styles.css` |
+| `tests/` | Unit, API, migration and browser tests |
+
+The panel calls a JSON API with an HttpOnly session cookie. IPTV players fetch
+`/m3u/<playlist>.m3u?key=...` without a browser session. The key is an HMAC of
+the playlist id and its `share_version`; rotating the version revokes old links.
+
+## Setup
+
+Requires Python 3.11+ and a PostgreSQL database.
+
+```bash
+python -m venv .venv
+. .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env        # fill DATABASE_URL and NEON_AUTH_BASE_URL
 python app.py
 ```
 
-Then open **http://localhost:8765** in your browser.
+Open `http://localhost:8765` (or `PORT`). The database schema is created on
+start; only additive changes are applied.
 
-To run on a custom port:
-```powershell
-$env:PORT=9000; python app.py
+### Neon Auth and the first admin
+
+Sign-in uses Neon Auth email one-time codes. Create the account in Neon Auth
+first, then grant admin access once from the server:
+
+```bash
+python scripts/grant_admin.py list
+python scripts/grant_admin.py grant you@example.com owner
 ```
 
-## Core Features
+Every later grant can be done in **Administration** in the panel. There is no
+password stored by this application.
 
-1. **Multi-Playlist Management**: Create, rename, duplicate, delete, and configure XMLTV EPG URLs (`x-tvg-url` / `url-tvg`).
-2. **Live Hosted M3U Endpoint**: Every playlist is immediately served at `http://<your-server>:8765/m3u/<playlist-id>.m3u` and `.m3u8` for direct subscription in **TiviMate**, **VLC**, **Kodi**, or **IPTV Smarters**, plus one-click file download.
-3. **Auto Channel Logo Finder**:
-   - Fuzzy-matches channel names and `tvg-id` against a curated HD logo index + the live **IPTV-Org** logo database.
-   - Automatically generates dark-gradient SVG monogram badges when a niche channel has no external logo.
-4. **⚡ Bulk `.m3u8` Channel Implant**:
-   - Paste raw `.m3u8` stream links, `Channel Name | https://.../live.m3u8 | Category`, CSV lines, or `#EXTINF` blocks.
-   - Automatically extracts channel names, assigns categories, deduplicates URLs, and fetches logos in bulk.
-5. **📥 Auto-Import from M3U Playlists**:
-   - Import from remote M3U URLs (fetched server-side to bypass CORS), local `.m3u`/`.m3u8` files, or raw `#EXTM3U` text.
-   - Preview categories and cherry-pick which groups to import into an existing or new playlist.
-6. **Channel & Category Editor**:
-   - Edit channel name, `.m3u8` URL, category (`group-title`), logo (`tvg-logo`), `tvg-id`, `tvg-chno`, and custom `#EXTVLCOPT` HTTP `User-Agent` / `Referrer` headers.
-   - Rename categories, unassign channels from a category, or delete categories and their channels.
-7. **Built-in Live `.m3u8` Player & Stream Health Checker**:
-   - Preview `.m3u8` HLS streams directly in the browser using the docked video player.
-   - Probe stream status and latency (`ms`) concurrently via the Python backend.
+### Environment
+
+See `.env.example`. The important variables:
+
+- `DATABASE_URL` - Postgres connection string (required).
+- `NEON_AUTH_BASE_URL` - Neon Auth endpoint (required for sign-in).
+- `PUBLIC_BASE_URL` - public origin used in subscription links.
+- `ZEMY_ADMIN_SECRET` - stable secret for share links; changing it revokes them.
+- `STREAM_CHECK_HOURS` / `SOURCE_REFRESH_HOURS` - schedule intervals (0 disables).
+- `RUN_SCHEDULER=0` - disable background jobs entirely.
+
+## Subscription links
+
+For a playlist, the panel shows:
+
+```
+https://your-host/m3u/<playlist-id>.m3u?key=<hmac>
+https://your-host/m3u/<playlist-id>.m3u8?key=<hmac>
+```
+
+Use **Rotate subscription link** to invalidate one playlist, or **Settings >
+Rotate all subscription links** to invalidate all of them. Downloads are served
+from the panel and include only enabled channels.
+
+## Scheduled work
+
+Two in-process jobs run when enabled:
+
+1. **Health checks** every `STREAM_CHECK_HOURS` (default 6). They run only when
+   the last check is older than the interval.
+2. **Source refresh** every `SOURCE_REFRESH_HOURS` (default 6) for enabled M3U
+   sources used by a playlist.
+
+Both take a Postgres advisory lock, so overlapping instances do not run the
+same job twice. On hosts that sleep when idle, the jobs resume on the next wake
+up. Set `RUN_SCHEDULER=0` if an external cron should call the API instead.
+
+## Deploy
+
+- **Render**: `render.yaml` is ready. Set the secret environment variables in
+  the dashboard. Health check: `/api/health`.
+- **Docker**: `docker build -t zemyiptv . && docker run -p 8080:8080 --env-file .env zemyiptv`.
+- **Fly.io**: `fly.toml` uses the same image and health check.
+
+No persistent disk is needed; all state is in Postgres. Optional dependencies
+are not used, so the image is small and starts fast.
+
+## Tests
+
+```bash
+pip install -r requirements-dev.txt
+playwright install --with-deps chromium   # only for the browser test
+pytest
+```
+
+`pgserver` starts a temporary PostgreSQL server for the test run, so no real
+database is touched. The browser test drives the real UI: create a playlist,
+import a channel, check it against a local test stream, edit it and delete it.
+Without Playwright/browsers, that test is skipped.
+
+## Security notes
+
+- Every user-supplied URL is fetched only after resolving to a public address;
+  redirects are checked again. The HLS proxy is restricted to signed-in admins.
+- Mutating requests require a same-origin request and `X-Requested-With`; the
+  session cookie is HttpOnly and `SameSite=Strict`.
+- SQL is parameterised. Output is escaped in the browser; the app sends no
+  unescaped user data.
+- Share links are HMAC-protected and revocable. They expose only one playlist,
+  not signed stream URLs or account data.
+- Secrets stay on the server. Only `NEON_AUTH_*` values the server needs are
+  configured, and the browser never learns the Neon Auth base URL.
+
+## Features removed in this overhaul
+
+These were removed on purpose: they were unreliable, unauthorized, or
+duplicated a simpler path. Existing database rows are not deleted.
+
+| Removed | Reason |
+| --- | --- |
+| Televizo, smotret.tv, tvnow.st, theDaddy and other site scrapers | Unauthorized access, frequent breakage, required headless Chromium |
+| YouTube / RuTube / Dailymotion source search | Scraping and unlicensed streams; high maintenance |
+| 25k provider catalog sync and bundled stream lists | Stale links, large memory use, not owned by the user |
+| Auto-failover backup promotion and backup-source UI | Depended on scraped sources; could silently change a working URL |
+| Xtream Codes importer | Narrow convenience; M3U import covers the same data |
+| Public SSH tunnels (localhost.run, pinggy) and `/watch` provider embeds | Security risk; hosting already provides a public URL |
+| Logo search catalogs and SVG logo generation | External catalog drift; logos are now an editable field |
+| Google sign-in | The old flow could not be verified end-to-end; email codes are reliable |
+| Cloud bundle ZIP download | Not needed when playlists are served by the app |
+| Separate admin pages and duplicate stylesheets | Replaced by one panel and one stylesheet |
+
+## Limitations
+
+- Live sign-in with Neon Auth must be verified against your Neon project; tests
+  cover the session and permission layers but not a real email delivery.
+- Some DRM-protected or token-bound streams cannot play in a browser preview
+  even though an IPTV player can play them.
+- The scheduler runs inside the web process. On a free host that sleeps, checks
+  do not run while the service is asleep.
+- The in-browser preview loads hls.js from jsDelivr. If that CDN is blocked, the
+  preview shows an error but external IPTV players are unaffected.
