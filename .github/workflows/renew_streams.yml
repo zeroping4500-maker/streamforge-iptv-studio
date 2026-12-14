@@ -26,10 +26,12 @@ jobs:
       - name: 📥 Checkout repository
         uses: actions/checkout@v4
 
-      - name: 🐍 Set up Python 3.11.9
+      - name: 🐍 Set up Python 3.11.18
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11.9'
+          # ubuntu-latest is 26.04, and setup-python has no 3.11.9 build for it.
+          # 3.11.18 is the newest 3.11 patch published for 26.04.
+          python-version: '3.11.18'
           cache: 'pip'
 
       - name: 🔑 Check that DATABASE_URL is set
