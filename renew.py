@@ -31,6 +31,9 @@ DEFAULT_SKEW_MINUTES = 45
 DEFAULT_STALE_MINUTES = 90
 DEFAULT_MAX_PROBES = 400
 DEFAULT_PROBE_WORKERS = 8
+# Read the channel table a page at a time, so a 512 MB container never holds
+# every channel at once.
+DEFAULT_CANDIDATE_BATCH = 200
 
 
 # ---------------------------------------------------------------------------
@@ -209,21 +212,60 @@ def prove_urls(changes: dict, channels_by_id: dict, probe=None, workers=None) ->
 # Database
 # ---------------------------------------------------------------------------
 
+def candidate_batch_size() -> int:
+    """How many channel rows to read per query (``RENEW_CANDIDATE_BATCH``)."""
+    size = int(_number_env("RENEW_CANDIDATE_BATCH", DEFAULT_CANDIDATE_BATCH))
+    return max(1, min(size or DEFAULT_CANDIDATE_BATCH, 1000))
+
+
+def iter_candidates(batch_size=None):
+    """Yield enabled channels of enabled M3U sources, one page at a time.
+
+    Uses keyset paging on ``(source_id, channel id)``, so only one page of rows
+    is in memory. Nothing is held open between pages, and the caller can stop
+    early without leaving a cursor or transaction behind.
+    """
+    size = int(batch_size or candidate_batch_size())
+    size = max(1, min(size, 1000))
+    last_source, last_id = "", ""
+    while True:
+        with db.get_db() as conn:
+            rows = conn.execute(
+                """
+                SELECT c.id, c.name, c.url, c.tvg_id, c.user_agent, c.referrer,
+                       c.last_checked_at, c.source_id, s.url AS source_url,
+                       s.name AS source_name
+                  FROM channels c
+                  JOIN provider_sources s ON s.id = c.source_id
+                 WHERE c.enabled = 1 AND s.enabled = 1 AND s.provider_type = 'm3u'
+                   AND (s.id, c.id) > (%s::text, %s::text)
+                 ORDER BY s.id, c.id
+                 LIMIT %s
+                """,
+                (last_source, last_id, size),
+            ).fetchall()
+        if not rows:
+            return
+        for row in rows:
+            yield dict(row)
+        if len(rows) < size:
+            return
+        last_source, last_id = str(rows[-1]["source_id"]), str(rows[-1]["id"])
+
+
 def load_candidates() -> list:
     """Enabled channels that belong to an enabled M3U subscription source."""
-    with db.get_db() as conn:
-        rows = conn.execute(
-            """
-            SELECT c.id, c.name, c.url, c.tvg_id, c.user_agent, c.referrer,
-                   c.last_checked_at, c.source_id, s.url AS source_url,
-                   s.name AS source_name
-              FROM channels c
-              JOIN provider_sources s ON s.id = c.source_id
-             WHERE c.enabled = 1 AND s.enabled = 1 AND s.provider_type = 'm3u'
-             ORDER BY s.id, c.id
-            """
-        ).fetchall()
-    return [dict(row) for row in rows]
+    return list(iter_candidates())
+
+
+def export_enabled() -> bool:
+    """Whether to write ``output/*.m3u`` (off with ``RENEW_EXPORT=0``).
+
+    A short-lived cron container has no use for the files: the panel serves
+    playlists from the database. The GitHub workflow keeps the export on so the
+    playlists stay in the repository.
+    """
+    return os.environ.get("RENEW_EXPORT", "1").strip() != "0"
 
 
 def store_renewed(renewed: dict, channels_by_id: dict) -> int:
@@ -314,11 +356,15 @@ def run(base_dir=None, now=None, probe=None) -> dict:
     """Renew the expiring links, then export. Safe to call twice."""
     base_dir = base_dir or os.path.dirname(os.path.abspath(__file__))
     now = int(now or time.time())
-    candidates = load_candidates()
-    expiring = select_expiring(candidates, now)
+    candidates = 0
+    expiring = []
+    for channel in iter_candidates():
+        candidates += 1
+        if renewal_reason(channel, now):
+            expiring.append(channel)
     channels_by_id = {channel["id"]: channel for channel in expiring}
     summary = {
-        "sources": 0, "candidates": len(candidates), "expiring": len(expiring),
+        "sources": 0, "candidates": candidates, "expiring": len(expiring),
         "matched": 0, "renewed": 0, "skipped": 0, "failed_sources": [],
         "exported": [],
     }
@@ -350,5 +396,5 @@ def run(base_dir=None, now=None, probe=None) -> dict:
     proven = prove_urls(changes, channels_by_id, probe=probe)
     summary["renewed"] = store_renewed(proven, channels_by_id)
     summary["skipped"] = len(expiring) - summary["renewed"]
-    summary["exported"] = export_playlists(base_dir)
+    summary["exported"] = export_playlists(base_dir) if export_enabled() else []
     return summary

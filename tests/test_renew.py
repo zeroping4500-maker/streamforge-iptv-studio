@@ -1,7 +1,11 @@
 """Expiring-link renewal: selection, matching, proof and refusal to run."""
 
+import time
+
+import db
 import m3u
 import renew
+import services
 
 NOW = 1_800_000_000
 
@@ -118,3 +122,85 @@ def test_run_with_nothing_to_renew_is_a_clean_no_op(prepared_db, clean_db, tmp_p
     assert summary["candidates"] == 0
     assert summary["exported"] == []
     assert not (tmp_path / "channels.m3u").exists()
+
+
+def test_iter_candidates_pages_through_the_channel_table(monkeypatch):
+    """A 512 MB container must never hold every channel at once."""
+    rows = [{"id": "ch_%02d" % i, "source_id": "src_1"} for i in range(5)]
+    pages = []
+
+    class FakeCursor:
+        def __init__(self, items):
+            self.items = items
+
+        def fetchall(self):
+            return self.items
+
+    class FakeConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def execute(self, _sql, params=()):
+            last_source, last_id, size = params
+            pages.append(size)
+            page = [r for r in rows
+                    if (r["source_id"], r["id"]) > (last_source, last_id)][:size]
+            return FakeCursor(page)
+
+    monkeypatch.setattr(renew.db, "get_db", lambda: FakeConn())
+    assert [r["id"] for r in renew.iter_candidates(batch_size=2)] == [r["id"] for r in rows]
+    assert pages == [2, 2, 2]
+
+
+def test_run_exports_the_playlists_by_default(prepared_db, clean_db, tmp_path, monkeypatch):
+    monkeypatch.delenv("RENEW_EXPORT", raising=False)
+    playlist = services.create_playlist("Daily")
+    services.create_channel(playlist["id"],
+                            {"name": "One", "url": "https://cdn.test/one.m3u8"})
+    summary = renew.run(base_dir=str(tmp_path), probe=lambda *a: {"status": "online"})
+    assert [item["name"] for item in summary["exported"]] == ["Daily"]
+    assert summary["exported"][0]["channels"] == 1
+    assert (tmp_path / "channels.m3u").exists()
+    assert (tmp_path / "output" / "channels.m3u").exists()
+
+
+def test_run_can_skip_the_export_on_a_short_lived_container(prepared_db, clean_db, tmp_path,
+                                                          monkeypatch):
+    playlist = services.create_playlist("Daily")
+    services.create_channel(playlist["id"],
+                            {"name": "One", "url": "https://cdn.test/one.m3u8"})
+    monkeypatch.setenv("RENEW_EXPORT", "0")
+    summary = renew.run(base_dir=str(tmp_path), probe=lambda *a: {"status": "online"})
+    assert summary["exported"] == []
+    assert not (tmp_path / "output").exists()
+    assert not (tmp_path / "channels.m3u").exists()
+
+
+def test_run_keeps_the_old_link_when_the_source_fetch_fails(prepared_db, clean_db, tmp_path,
+                                                           monkeypatch):
+    expired = int(time.time()) - 60
+    playlist = services.create_playlist("Daily")
+    channel = services.create_channel(
+        playlist["id"],
+        {"name": "News One", "tvg_id": "News.One",
+         "url": "https://cdn.test/a.m3u8?exp=%d" % expired},
+    )
+    source = services.create_source("Owner list", "https://provider.test/list.m3u")
+    with db.get_db() as conn:
+        conn.execute("UPDATE channels SET source_id = %s WHERE id = %s",
+                     (source["id"], channel["id"]))
+
+    def refuse(_url, timeout=15.0):
+        raise OSError("source unreachable")
+
+    monkeypatch.setattr(renew, "fetch_source_text", refuse)
+    summary = renew.run(base_dir=str(tmp_path), probe=lambda *a: {"status": "online"})
+    assert summary["candidates"] == 1
+    assert summary["expiring"] == 1
+    assert summary["renewed"] == 0
+    assert summary["failed_sources"][0]["source"] == "Owner list"
+    stored = services.get_channel(channel["id"])
+    assert stored["url"].endswith("?exp=%d" % expired)

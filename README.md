@@ -158,6 +158,50 @@ repository secret:
 Use **Actions > ZEMYIPTV scheduled jobs > Run workflow** to start it by hand.
 The runner uses `CHECK_WORKERS=8`; the small web host uses the default 3.
 
+### Hourly stream-link renewal
+
+A provider signs its stream links and they stop working after about an hour, so
+the links must be renewed hourly. GitHub defers an hourly schedule on a quiet
+repository (runs arrived 15 hours apart), so the main trigger is a **Northflank
+cron job** in the same project. It runs the same image with one command:
+
+```bash
+python cloud_renew.py
+```
+
+It needs no build step of its own and no extra file: `Dockerfile` already copies
+`cloud_renew.py`, `renew.py` and `jobs.py`, and `requirements.txt` is enough.
+**Playwright is not needed in the cron container.** The browser is only an
+optional fallback for a subscription URL that refuses a plain HTTP fetch; the
+image has no Chromium, the plain fetch is tried first, and a failed fetch leaves
+every stored link unchanged. The GitHub workflow keeps Chromium, so it still acts
+as the fallback for such a provider.
+
+Set these variables on the cron job (copy the values from the web service):
+
+| Variable | Why |
+| --- | --- |
+| `DATABASE_URL` | The Neon connection string. The run exits 2 without it. |
+| `ZEMY_ADMIN_SECRET` | Not used by the renewer, but keep it equal to the web service so a share link never differs between them. |
+| `PUBLIC_BASE_URL` | Same public origin as the web service. |
+| `NEON_AUTH_BASE_URL` | Not used by the renewer; copy it so the job matches the service exactly. |
+| `RENEW_EXPORT=0` | Optional. Skips writing `output/*.m3u` on a container that throws its disk away. The panel serves playlists from the database. |
+| `RENEW_PROBE_WORKERS=4` | Optional. Lower than 8 on a 0.2 vCPU plan. |
+
+Do not copy `RUN_SCHEDULER` as `1`. `cloud_renew.py` never starts the in-app
+scheduler; keep `RUN_SCHEDULER=0` on the web service.
+
+A run behaves like this:
+
+- It takes the `zemy:renew` Postgres advisory lock. If another run holds it, it
+  prints `cloud_renew: skipped, another run holds the lock zemy:renew` and exits 0.
+- If no linked channel has an expiring link, it prints
+  `cloud_renew: nothing to renew` and exits 0.
+- It reads the channel table a page at a time (`RENEW_CANDIDATE_BATCH`, default
+  200 rows), so it stays small on a 512 MB container.
+- It exits 1 only on a real failure, such as a database write error. A source
+  that cannot be fetched is reported and the stored links are left alone.
+
 ## Deploy
 
 - **Render**: `render.yaml` is ready. Set the secret environment variables in

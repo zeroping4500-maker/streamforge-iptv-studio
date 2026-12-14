@@ -11,7 +11,10 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
+# cloud_renew.py and jobs.py let the same image run as a Northflank cron job
+# (command: python cloud_renew.py) without turning on the in-app scheduler.
 COPY app.py admin.py auth.py db.py liveness.py m3u.py net.py services.py ./
+COPY cloud_renew.py renew.py jobs.py ./
 COPY static ./static
 
 RUN useradd --system --uid 10001 zemy && chown -R zemy:zemy /app

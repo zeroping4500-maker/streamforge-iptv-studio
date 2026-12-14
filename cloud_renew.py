@@ -1,14 +1,26 @@
 #!/usr/bin/env python3
 """Renew expiring ZEMYIPTV stream links, then export the playlists.
 
-Run hourly by ``.github/workflows/renew_streams.yml``, or by hand:
+Runs from three places, all with this one command and one advisory lock:
 
-    DATABASE_URL='postgres://...' python cloud_renew.py
+* the Northflank cron job in project "Enn" (every hour, main trigger);
+* ``.github/workflows/renew_streams.yml`` (backup trigger);
+* a shell, for a manual run:
+
+      DATABASE_URL='postgres://...' python cloud_renew.py
 
 Only the channels whose signed link is expiring, expired or stale are touched,
 so a run where nothing needs renewal makes no network calls. The run takes the
 ``zemy:renew`` Postgres advisory lock, so two runners never renew at the same
-time, and it exits 0 when there was nothing to do.
+time, and it exits 0 when there was nothing to do or another run holds the lock.
+
+It is safe on a small container: the channel table is read a page at a time
+(``RENEW_CANDIDATE_BATCH``, default 200 rows) and only the expiring channels
+stay in memory. Playwright is not needed: it is the optional browser fallback
+for a source that refuses a plain HTTP fetch, and without it the fetch error is
+reported and the stored links are left alone. Set ``RENEW_EXPORT=0`` on a
+short-lived container to skip writing ``output/*.m3u`` files that would be
+thrown away.
 """
 
 import sys
@@ -52,6 +64,13 @@ def main(argv=None) -> int:
     for failed in summary["failed_sources"]:
         print("  source failed: %s: %s" % (failed["source"], failed["error"]),
               file=sys.stderr, flush=True)
+    if summary["expiring"] == 0:
+        print(
+            "cloud_renew: nothing to renew, %d linked channel(s) have a fresh link, "
+            "%d playlist(s) exported" % (summary["candidates"], len(summary["exported"])),
+            flush=True,
+        )
+        return 0
     print(
         "cloud_renew: sources=%d candidates=%d expiring=%d matched=%d renewed=%d "
         "skipped=%d exported=%d duration=%.1fs"
