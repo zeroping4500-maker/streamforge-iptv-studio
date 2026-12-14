@@ -6,6 +6,7 @@ the panel, the scheduler and the tests.
 """
 
 import concurrent.futures
+import os
 import re
 import threading
 import time
@@ -17,8 +18,26 @@ import m3u
 import net
 
 MAX_SCAN = 10000
-CHECK_WORKERS = 6
+DEFAULT_CHECK_WORKERS = 3
+MAX_CHECK_WORKERS = 32
 DEFAULT_CATEGORY = "Uncategorized"
+
+
+def check_workers() -> int:
+    """How many streams one check probes at the same time.
+
+    Read from ``CHECK_WORKERS`` on every run, so a small host can lower it
+    without a code change. The default is 3 because a 0.2 vCPU instance must
+    still answer web requests while a check runs.
+    """
+    try:
+        value = int(os.environ.get("CHECK_WORKERS", "") or DEFAULT_CHECK_WORKERS)
+    except ValueError:
+        return DEFAULT_CHECK_WORKERS
+    return max(1, min(value, MAX_CHECK_WORKERS))
+
+
+CHECK_WORKERS = check_workers()
 
 
 class ValidationError(ValueError):
@@ -804,7 +823,7 @@ def _check_many(job_id, channels, trigger="manual"):
         return {"total": 0, "online": 0, "offline": 0}
     online = offline = unknown = 0
     started = _now()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=CHECK_WORKERS) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=check_workers()) as pool:
         futures = {
             pool.submit(net.probe_stream, ch["url"], ch.get("user_agent") or "",
                         ch.get("referrer") or "", 8.0): ch

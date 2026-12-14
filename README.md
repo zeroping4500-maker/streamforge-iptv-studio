@@ -98,6 +98,7 @@ See `.env.example`. The important variables:
 - `PUBLIC_BASE_URL` - public origin used in subscription links.
 - `ZEMY_ADMIN_SECRET` - stable secret for share links; changing it revokes them.
 - `STREAM_CHECK_HOURS` / `SOURCE_REFRESH_HOURS` - schedule intervals (0 disables).
+- `CHECK_WORKERS` - concurrent stream probes per check (default 3, max 32).
 - `RUN_SCHEDULER=0` - disable background jobs entirely.
 
 ## Subscription links
@@ -125,6 +126,37 @@ Two in-process jobs run when enabled:
 Both take a Postgres advisory lock, so overlapping instances do not run the
 same job twice. On hosts that sleep when idle, the jobs resume on the next wake
 up. Set `RUN_SCHEDULER=0` if an external cron should call the API instead.
+
+### Running the jobs from the command line
+
+`jobs.py` runs the same two jobs without a web server, against the same
+database. Use it on a big runner (for example GitHub Actions) and keep the web
+host small with `RUN_SCHEDULER=0`.
+
+```bash
+# check every enabled channel once
+DATABASE_URL='postgres://...' python jobs.py check-channels
+
+# re-sync enabled M3U sources not synced in the last 5 hours
+DATABASE_URL='postgres://...' python jobs.py refresh-sources --max-age-hours 5
+```
+
+Each run prints one summary line, for example
+`check-channels: checked=120 ok=96 failed=20 unknown=4 workers=8 duration=74.2s`,
+and exits non-zero on a real failure (no database, a raised error, or every
+source sync failing). It takes the same advisory lock as the app, so a run
+that overlaps a live scheduler prints `skipped` and exits 0.
+
+`.github/workflows/jobs.yml` runs `check-channels` every 6 hours and
+`refresh-sources` every 6 hours (offset by 20 minutes) on `ubuntu-latest`, with
+`timeout-minutes: 30` and a `zemy-jobs` concurrency group. It needs one
+repository secret:
+
+- **`DATABASE_URL`** - the Neon connection string. GitHub: **Settings > Secrets
+  and variables > Actions > New repository secret**.
+
+Use **Actions > ZEMYIPTV scheduled jobs > Run workflow** to start it by hand.
+The runner uses `CHECK_WORKERS=8`; the small web host uses the default 3.
 
 ## Deploy
 
@@ -187,6 +219,7 @@ duplicated a simpler path. Existing database rows are not deleted.
 - Some DRM-protected or token-bound streams cannot play in a browser preview
   even though an IPTV player can play them.
 - The scheduler runs inside the web process. On a free host that sleeps, checks
-  do not run while the service is asleep.
+  do not run while the service is asleep. On a small host, set
+  `RUN_SCHEDULER=0` and let `.github/workflows/jobs.yml` do the work.
 - The in-browser preview loads hls.js from jsDelivr. If that CDN is blocked, the
   preview shows an error but external IPTV players are unaffected.

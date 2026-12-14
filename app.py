@@ -58,10 +58,16 @@ def _flag(name, default=True):
 
 
 def _hours(name, default_hours):
+    """Read a positive number of hours from the environment, or use the default."""
     try:
         return max(0.0, float(os.environ.get(name, "") or default_hours))
     except ValueError:
         return default_hours
+
+
+def _scheduler_hours(name):
+    """Job interval in hours. 0 switches that job off."""
+    return _hours(name, 6.0)
 
 
 def rate_ok(key, limit, window=600):
@@ -757,7 +763,7 @@ class Handler(SimpleHTTPRequestHandler):
 
 
 def _health_loop(stop):
-    hours = _hours("STREAM_CHECK_HOURS", 6)
+    hours = _scheduler_hours("STREAM_CHECK_HOURS")
     if hours <= 0:
         SCHEDULER_STATE["health"] = "disabled"
         return
@@ -766,7 +772,7 @@ def _health_loop(stop):
             raw = db.acquire_job_lock("zemy:health")
             if raw:
                 try:
-                    age = _hours("STREAM_CHECK_HOURS", 6)
+                    age = _scheduler_hours("STREAM_CHECK_HOURS")
                     due = True
                     with db.get_db() as conn:
                         row = conn.execute("SELECT MAX(ran_at) AS at FROM health_logs").fetchone()
@@ -790,7 +796,7 @@ def _health_loop(stop):
 
 
 def _source_loop(stop):
-    hours = _hours("SOURCE_REFRESH_HOURS", 6)
+    hours = _scheduler_hours("SOURCE_REFRESH_HOURS")
     if hours <= 0:
         SCHEDULER_STATE["sources"] = "disabled"
         return
