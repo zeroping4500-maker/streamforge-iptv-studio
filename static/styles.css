@@ -493,6 +493,38 @@ tbody tr.selected:hover { background: rgba(67, 118, 210, 0.2); }
 
 .form-narrow { max-width: 560px; }
 
+/* Source finder ----------------------------------------------------------- */
+
+.finder-panel { padding: 16px; }
+.finder-target {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--border-soft);
+}
+.finder-target label { margin: 0; font-size: 12px; color: var(--muted); }
+.finder-target select { width: auto; min-width: 200px; max-width: 320px; }
+.finder-form { max-width: 720px; }
+.finder-form .field { margin-bottom: 12px; }
+.check-row { display: flex; flex-wrap: wrap; gap: 10px 18px; margin: 2px 0 14px; }
+.finder-results { margin-top: 16px; }
+.repo-card { margin-bottom: 10px; }
+.repo-head { padding: 10px 12px; border-bottom: 1px solid var(--border-soft); }
+.repo-file {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border-soft);
+}
+.repo-file:last-child { border-bottom: 0; }
+.repo-file-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+
 .sidebar-theme .collapse-btn { color: var(--muted); }
 
 .mobile-only { display: none; }

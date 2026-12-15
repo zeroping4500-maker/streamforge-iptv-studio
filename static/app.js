@@ -40,7 +40,8 @@
     playlists: [],
     detail: null,
     sources: [],
-    monitor: { q: '', status: 'attention', playlist: '', sort: 'status', page: 1, total: 0, items: [] }
+    monitor: { q: '', status: 'attention', playlist: '', sort: 'status', page: 1, total: 0, items: [] },
+    finder: { tab: 'single', sources: { single: [], gh: [] }, ghRepos: [], bulkResults: [] }
   };
 
   // ---------------------------------------------------------------------
@@ -554,6 +555,7 @@
     try {
       if (state.page === 'playlists' && parts[1]) await renderPlaylist(parts[1], parts[2] || 'channels', seq);
       else if (state.page === 'sources') await renderSources(seq);
+      else if (state.page === 'finder') await renderFinder(seq);
       else if (state.page === 'monitor') await renderMonitor(seq);
       else if (state.page === 'settings') await renderSettings(seq);
       else if (state.page === 'admin') await renderAdmin(seq);
@@ -1424,6 +1426,7 @@
 
   async function renderSources(seq) {
     const header = pageHead('Sources', 'Subscription URLs that can refresh signed channel links.',
+      '<a class="btn" href="#/finder">' + ICONS.search + 'Find sources</a>' +
       '<button class="btn btn-primary" data-act="new-source">' + ICONS.plus + 'Add source</button>');
     pageEl.innerHTML = header + loadingPage();
     const data = await api('/api/sources');
@@ -1512,6 +1515,361 @@
     await api('/api/sources/' + encodeURIComponent(source.id), { method: 'DELETE' });
     toast('Source deleted.');
     await renderSources(routeSeq);
+  }
+
+  // ---------------------------------------------------------------------
+  // Source finder (Televizio, GitHub, web, bulk and deep search)
+  // ---------------------------------------------------------------------
+
+  function finderPlaylist() {
+    const select = $('#finder-playlist');
+    const value = select ? select.value : '';
+    if (!value) toast('Create a playlist first.', 'error');
+    return value;
+  }
+
+  function channelsToM3u(items) {
+    const lines = ['#EXTM3U'];
+    for (const item of items || []) {
+      if (!item || !item.url) continue;
+      const attrs = [];
+      if (item.tvg_id) attrs.push('tvg-id="' + String(item.tvg_id).replace(/"/g, '') + '"');
+      if (item.logo) attrs.push('tvg-logo="' + String(item.logo).replace(/"/g, '') + '"');
+      attrs.push('group-title="' + String(item.category || 'Live TV').replace(/"/g, '') + '"');
+      const name = String(item.name || item.requested_name || 'Channel').replace(/[\r\n]+/g, ' ');
+      lines.push('#EXTINF:-1 ' + attrs.join(' ') + ',' + name);
+      if (item.referrer) lines.push('#EXTVLCOPT:http-referrer=' + item.referrer);
+      if (item.user_agent) lines.push('#EXTVLCOPT:http-user-agent=' + item.user_agent);
+      lines.push(item.url);
+    }
+    return lines.length > 1 ? lines.join('\n') + '\n' : '';
+  }
+
+  function finderStatus(item) {
+    if (item.status === 'online') {
+      return '<span class="status status-online">Online' + (item.latency_ms ? ' ' + fmtMs(item.latency_ms) : '') + '</span>';
+    }
+    if (item.status === 'offline') return '<span class="status status-offline">Offline</span>';
+    if (item.status === 'not_found') return '<span class="status status-unknown">Not found</span>';
+    return '<span class="status status-unknown">Not checked</span>';
+  }
+
+  function foundRows(sources, key) {
+    return sources.map((item, index) => `
+      <tr>
+        <td><span class="cell-strong">${esc(item.name)}</span>
+          <span class="cell-sub">${esc(item.source || '')}${item.confidence ? ' · ' + item.confidence + '%' : ''}</span></td>
+        <td>${finderStatus(item)}</td>
+        <td class="cell-mono col-hide-sm"><span class="truncate" title="${esc(item.url)}">${esc(item.url)}</span></td>
+        <td class="actions"><button class="btn btn-sm" data-act="finder-add" data-key="${key}" data-idx="${index}">${ICONS.plus}Add</button></td>
+      </tr>`).join('');
+  }
+
+  function foundTable(sources, key) {
+    return `<div class="panel"><div class="table-wrap"><table>
+      <thead><tr><th>Channel</th><th>Status</th><th class="col-hide-sm">Stream URL</th><th class="actions"></th></tr></thead>
+      <tbody>${foundRows(sources, key)}</tbody></table></div></div>`;
+  }
+
+  async function renderFinder(seq) {
+    await ensurePlaylists();
+    if (seq !== routeSeq) return;
+    const finder = state.finder;
+    const playlistOptions = state.playlists.map((playlist) =>
+      `<option value="${esc(playlist.id)}">${esc(playlist.name)}</option>`).join('');
+    const pane = (key) => finder.tab === key ? '' : ' hidden';
+    pageEl.innerHTML = pageHead('Source finder',
+      'Find live stream links by channel name from Televizio, GitHub and the open web.') + `
+      <div class="tabs" role="tablist">
+        <button class="tab ${finder.tab === 'single' ? 'active' : ''}" data-act="finder-tab" data-tab="single">Single channel</button>
+        <button class="tab ${finder.tab === 'bulk' ? 'active' : ''}" data-act="finder-tab" data-tab="bulk">Bulk names</button>
+        <button class="tab ${finder.tab === 'gh' ? 'active' : ''}" data-act="finder-tab" data-tab="gh">GitHub &amp; web</button>
+      </div>
+      <div class="panel finder-panel">
+        <div class="finder-target">
+          <label for="finder-playlist">Add to playlist</label>
+          <select id="finder-playlist">${playlistOptions || '<option value="">No playlists</option>'}</select>
+          ${state.playlists.length ? '' : '<span class="hint">Create a playlist first to add found channels.</span>'}
+        </div>
+        <div data-pane="single"${pane('single')}>
+          <div class="finder-form">
+            <div class="field"><label for="finder-q">Channel name</label>
+              <input id="finder-q" type="text" maxlength="120" placeholder="e.g. BBC One, Rossiya 1, Arena Sport"></div>
+            <div class="check-row">
+              <label class="checkbox"><input type="checkbox" id="finder-tv" checked> Televizio live</label>
+              <label class="checkbox"><input type="checkbox" id="finder-web" checked> Web search</label>
+              <label class="checkbox"><input type="checkbox" id="finder-gh" checked> GitHub code</label>
+              <label class="checkbox"><input type="checkbox" id="finder-probe" checked> Probe live</label>
+              <label class="checkbox"><input type="checkbox" id="finder-strict" checked> Strict match</label>
+            </div>
+            <button class="btn btn-primary" id="btn-finder-search" type="button">${ICONS.search}Search sources</button>
+          </div>
+          <div id="finder-single-results" class="finder-results"></div>
+        </div>
+        <div data-pane="bulk"${pane('bulk')}>
+          <div class="finder-form">
+            <div class="field"><label for="bulk-names">Channel names <span class="label-note">(one per line, up to 100)</span></label>
+              <textarea id="bulk-names" placeholder="One channel name per line"></textarea></div>
+            <div class="check-row">
+              <label class="checkbox"><input type="checkbox" id="bulk-tv" checked> Televizio live</label>
+              <label class="checkbox"><input type="checkbox" id="bulk-web" checked> Web search</label>
+              <label class="checkbox"><input type="checkbox" id="bulk-gh" checked> GitHub code</label>
+              <label class="checkbox"><input type="checkbox" id="bulk-probe" checked> Probe live</label>
+              <label class="checkbox"><input type="checkbox" id="bulk-strict" checked> Strict match</label>
+            </div>
+            <button class="btn btn-primary" id="btn-bulk-search" type="button">${ICONS.search}Search names</button>
+            <span id="bulk-progress" class="hint"></span>
+          </div>
+          <div id="bulk-results" class="finder-results"></div>
+          <div style="margin-top:12px"><button class="btn" id="btn-bulk-import" type="button" hidden>${ICONS.upload}Import all found</button></div>
+        </div>
+        <div data-pane="gh"${pane('gh')}>
+          <div class="finder-form">
+            <div class="field"><label for="gh-q">Channel or keyword</label>
+              <input id="gh-q" type="text" maxlength="80" placeholder="e.g. sport, news, albania, lithuania"></div>
+            <button class="btn btn-primary" id="btn-gh-search" type="button">${ICONS.search}Search GitHub &amp; web</button>
+          </div>
+          <div id="gh-results" class="finder-results"></div>
+        </div>
+      </div>`;
+    bindFinder();
+  }
+
+  function bindFinder() {
+    const singleBtn = $('#btn-finder-search');
+    if (singleBtn) singleBtn.addEventListener('click', () => runDeepFinder(singleBtn).catch((error) => toast(error.message, 'error')));
+    const bulkBtn = $('#btn-bulk-search');
+    if (bulkBtn) bulkBtn.addEventListener('click', () => runBulkFinder(bulkBtn).catch((error) => toast(error.message, 'error')));
+    const ghBtn = $('#btn-gh-search');
+    if (ghBtn) ghBtn.addEventListener('click', () => runGithubFinder(ghBtn).catch((error) => toast(error.message, 'error')));
+    const importBtn = $('#btn-bulk-import');
+    if (importBtn) importBtn.addEventListener('click', () => importBulkFound(importBtn).catch((error) => toast(error.message, 'error')));
+    const input = $('#finder-q');
+    if (input) input.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') { event.preventDefault(); runDeepFinder(singleBtn).catch((error) => toast(error.message, 'error')); }
+    });
+  }
+
+  async function runDeepFinder(button) {
+    const input = $('#finder-q');
+    const q = input ? input.value.trim() : '';
+    if (!q) { toast('Enter a channel name.', 'error'); return; }
+    const params = new URLSearchParams({
+      q,
+      probe: $('#finder-probe') && $('#finder-probe').checked ? '1' : '0',
+      include_televizo: $('#finder-tv') && $('#finder-tv').checked ? '1' : '0',
+      include_web: $('#finder-web') && $('#finder-web').checked ? '1' : '0',
+      include_github: $('#finder-gh') && $('#finder-gh').checked ? '1' : '0',
+      strict: $('#finder-strict') && $('#finder-strict').checked ? '1' : '0'
+    });
+    const wrap = $('#finder-single-results');
+    busy(button, true, 'Searching');
+    if (wrap) wrap.innerHTML = '<div class="loading-block"><span class="spinner" aria-label="Searching"></span></div>';
+    try {
+      const data = await api('/api/sources/search?' + params.toString());
+      const sources = data.sources || [];
+      state.finder.sources.single = sources;
+      if (!wrap) return;
+      wrap.innerHTML = sources.length
+        ? `<h3 class="section-title">Results (${sources.length})</h3>` + foundTable(sources, 'single')
+        : emptyState('No sources found', 'Try a shorter name, clear Strict match or enable more engines.', '', ICONS.search);
+    } catch (error) {
+      if (wrap) wrap.innerHTML = `<div class="alert alert-error">${esc(error.message)}</div>`;
+    } finally {
+      busy(button, false);
+    }
+  }
+
+  function renderBulkResults(results) {
+    const wrap = $('#bulk-results');
+    if (!wrap) return;
+    if (!results.length) { wrap.innerHTML = ''; return; }
+    wrap.innerHTML = `<div class="panel"><div class="table-wrap"><table>
+      <thead><tr><th>Requested</th><th>Best match</th><th>Status</th><th>Source</th><th class="col-hide-sm">Stream URL</th></tr></thead>
+      <tbody>${results.map((item) => `
+        <tr>
+          <td>${esc(item.requested_name)}</td>
+          <td><span class="cell-strong">${esc(item.name || '—')}</span>${item.options_count > 1 ? `<span class="cell-sub">${item.options_count} options</span>` : ''}</td>
+          <td>${finderStatus(item)}</td>
+          <td>${esc(item.source || '—')}</td>
+          <td class="cell-mono col-hide-sm"><span class="truncate" title="${esc(item.url || '')}">${esc(item.url || '—')}</span></td>
+        </tr>`).join('')}</tbody></table></div></div>`;
+  }
+
+  async function runBulkFinder(button) {
+    const area = $('#bulk-names');
+    const raw = area ? area.value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean) : [];
+    const names = [];
+    for (const name of raw) if (!names.includes(name)) names.push(name);
+    if (!names.length) { toast('Enter at least one channel name.', 'error'); return; }
+    if (names.length > 100) { toast('Only the first 100 names are searched.', 'error'); names.length = 100; }
+    const wrap = $('#bulk-results');
+    const progress = $('#bulk-progress');
+    const importBtn = $('#btn-bulk-import');
+    if (importBtn) importBtn.hidden = true;
+    const options = {
+      probe_live: $('#bulk-probe') && $('#bulk-probe').checked,
+      include_televizo: $('#bulk-tv') && $('#bulk-tv').checked,
+      include_web: $('#bulk-web') && $('#bulk-web').checked,
+      include_github: $('#bulk-gh') && $('#bulk-gh').checked,
+      strict: $('#bulk-strict') && $('#bulk-strict').checked
+    };
+    const results = [];
+    state.finder.bulkResults = results;
+    busy(button, true, 'Searching');
+    try {
+      for (let index = 0; index < names.length; index += 8) {
+        const chunk = names.slice(index, index + 8);
+        if (progress) progress.textContent = 'Searching ' + (index + 1) + '–' + Math.min(index + 8, names.length) + ' of ' + names.length + '…';
+        const data = await api('/api/sources/bulk-search', { method: 'POST', body: { names: chunk, ...options } });
+        results.push(...(data.results || []));
+        state.finder.bulkResults = results;
+        renderBulkResults(results);
+      }
+      const found = results.filter((item) => item.found).length;
+      if (progress) progress.textContent = 'Done: ' + found + ' of ' + results.length + ' names have a match.';
+      if (importBtn) importBtn.hidden = found === 0;
+    } catch (error) {
+      if (progress) progress.textContent = '';
+      if (wrap) wrap.innerHTML = `<div class="alert alert-error">${esc(error.message)}</div>`;
+    } finally {
+      busy(button, false);
+    }
+  }
+
+  async function importBulkFound(button) {
+    const playlistId = finderPlaylist();
+    if (!playlistId) return;
+    const items = (state.finder.bulkResults || []).filter((item) => item.found && item.url);
+    const text = channelsToM3u(items);
+    if (!text) { toast('No found channels to import.', 'error'); return; }
+    busy(button, true, 'Importing');
+    try {
+      const result = await api('/api/playlists/' + encodeURIComponent(playlistId) + '/import', { method: 'POST', body: { text } });
+      toast('Imported ' + result.summary.imported + ' channels. ' + result.summary.duplicates + ' duplicates skipped.');
+    } finally {
+      busy(button, false);
+    }
+  }
+
+  async function addFoundSource(item) {
+    const playlistId = finderPlaylist();
+    if (!playlistId) return;
+    await api('/api/playlists/' + encodeURIComponent(playlistId) + '/channels', {
+      method: 'POST',
+      body: {
+        name: item.name || item.query_name || 'Channel', url: item.url,
+        category: item.category || 'Live TV', logo: item.logo || '',
+        tvg_id: item.tvg_id || '', user_agent: item.user_agent || '',
+        referrer: item.referrer || ''
+      }
+    });
+    toast('Channel added to the playlist.');
+  }
+
+  async function runGithubFinder(button) {
+    const input = $('#gh-q');
+    const q = input ? input.value.trim() : '';
+    if (!q) { toast('Enter a channel name or keyword.', 'error'); return; }
+    const wrap = $('#gh-results');
+    busy(button, true, 'Searching');
+    if (wrap) wrap.innerHTML = '<div class="loading-block"><span class="spinner" aria-label="Searching"></span></div>';
+    try {
+      const [reposResult, webResult] = await Promise.allSettled([
+        api('/api/github/search-repos?q=' + encodeURIComponent(q)),
+        api('/api/sources/web-search?q=' + encodeURIComponent(q) + '&probe=1')
+      ]);
+      const repos = reposResult.status === 'fulfilled' ? (reposResult.value.repositories || []) : [];
+      const web = webResult.status === 'fulfilled' ? (webResult.value.sources || []) : [];
+      state.finder.sources.gh = web;
+      state.finder.ghRepos = repos;
+      if (!wrap) return;
+      let html = '';
+      if (web.length) {
+        html += `<h3 class="section-title">Web streams (${web.length})</h3>` + foundTable(web, 'gh');
+      }
+      if (repos.length) {
+        html += `<h3 class="section-title" style="margin-top:18px">GitHub repositories (${repos.length})</h3>`;
+        html += repos.map((repo, repoIndex) => `
+          <div class="panel repo-card">
+            <div class="repo-head">
+              <a href="${safeUrl(repo.html_url)}" target="_blank" rel="noopener noreferrer">${esc(repo.full_name)}</a>
+              <span class="cell-muted"> · ${fmtCount(repo.stars)} stars</span>
+              ${repo.description ? `<div class="cell-sub">${esc(repo.description)}</div>` : ''}
+            </div>
+            ${(repo.files || []).length ? `<div class="repo-files">${repo.files.map((file, fileIndex) => `
+              <div class="repo-file">
+                <span class="mono">${esc(file.name)}</span>
+                <span class="repo-file-actions">
+                  <button class="btn btn-sm" type="button" data-act="gh-inspect" data-idx="${repoIndex}" data-file="${fileIndex}">Inspect</button>
+                  <button class="btn btn-sm" type="button" data-act="gh-import" data-idx="${repoIndex}" data-file="${fileIndex}">Import</button>
+                  <button class="btn btn-sm" type="button" data-act="gh-source" data-idx="${repoIndex}" data-file="${fileIndex}">Connect source</button>
+                </span>
+              </div>`).join('')}</div>` : '<p class="hint" style="padding:10px 12px">No .m3u files in the repository root.</p>'}
+          </div>`).join('');
+      }
+      wrap.innerHTML = html || emptyState('No results', 'Try a broader keyword such as news, sport or a country name.', '', ICONS.search);
+    } catch (error) {
+      if (wrap) wrap.innerHTML = `<div class="alert alert-error">${esc(error.message)}</div>`;
+    } finally {
+      busy(button, false);
+    }
+  }
+
+  function githubFile(repoIndex, fileIndex) {
+    const repo = state.finder.ghRepos[Number(repoIndex)];
+    const file = repo && repo.files ? repo.files[Number(fileIndex)] : null;
+    if (!repo || !file) throw new Error('That file is no longer in the results.');
+    return { repo, file };
+  }
+
+  async function importGithubFile(repo, file) {
+    const playlistId = finderPlaylist();
+    if (!playlistId) return;
+    const data = await api('/api/github/preview-playlist', { method: 'POST', body: { url: file.download_url } });
+    const text = channelsToM3u(data.channels || []);
+    if (!text) { toast('No channels found in that playlist.', 'error'); return; }
+    const result = await api('/api/playlists/' + encodeURIComponent(playlistId) + '/import', { method: 'POST', body: { text } });
+    toast('Imported ' + result.summary.imported + ' channels. ' + result.summary.duplicates + ' duplicates skipped.');
+  }
+
+  function inspectGithubFile(repo, file) {
+    let data = null;
+    openDialog({
+      title: 'Inspect playlist',
+      subtitle: repo.full_name + ' / ' + file.name,
+      submitLabel: 'Import all',
+      body: loadingPage(),
+      onSubmit: async () => {
+        const playlistId = finderPlaylist();
+        if (!playlistId) throw new Error('Create a playlist first.');
+        const text = channelsToM3u((data && data.channels) || []);
+        if (!text) throw new Error('No channels found in that playlist.');
+        const result = await api('/api/playlists/' + encodeURIComponent(playlistId) + '/import', { method: 'POST', body: { text } });
+        toast('Imported ' + result.summary.imported + ' channels. ' + result.summary.duplicates + ' duplicates skipped.');
+        return false;
+      }
+    });
+    api('/api/github/preview-playlist', { method: 'POST', body: { url: file.download_url } }).then((preview) => {
+      data = preview;
+      const body = $('.dialog-body', modal);
+      if (!body) return;
+      const channels = preview.channels || [];
+      body.innerHTML = `<p class="hint">${fmtCount(preview.total_channels)} channels found${preview.total_channels > channels.length ? ' (showing the first ' + channels.length + ')' : ''}.</p>` +
+        (channels.length ? `<div class="panel scroll" style="margin-top:10px"><div class="table-wrap"><table>
+          <thead><tr><th>Name</th><th class="col-hide-sm">Category</th><th class="col-hide-sm">URL</th></tr></thead>
+          <tbody>${channels.map((channel) => `<tr><td>${esc(channel.name)}</td><td class="col-hide-sm">${esc(channel.category || '')}</td><td class="cell-mono col-hide-sm"><span class="truncate" title="${esc(channel.url)}">${esc(channel.url)}</span></td></tr>`).join('')}</tbody>
+        </table></div></div>` : '<p class="hint">No channels found.</p>');
+    }).catch((error) => {
+      const body = $('.dialog-body', modal);
+      if (body) body.innerHTML = `<div class="alert alert-error">${esc(error.message)}</div>`;
+    });
+  }
+
+  async function connectGithubSource(repo, file) {
+    const name = (repo.full_name + ' (' + file.name + ')').slice(0, 120);
+    await api('/api/sources', { method: 'POST', body: { name, url: file.download_url } });
+    toast('Source added. Sync it into a playlist from the Sources page.');
   }
 
   // ---------------------------------------------------------------------
@@ -1917,6 +2275,29 @@
         syncSelection();
       }
       else if (action === 'new-source') { openSourceDialog(null); }
+      else if (action === 'finder-tab') {
+        state.finder.tab = target.dataset.tab;
+        $$('[data-act="finder-tab"]').forEach((tab) => tab.classList.toggle('active', tab === target));
+        $$('#page [data-pane]').forEach((pane) => { pane.hidden = pane.dataset.pane !== state.finder.tab; });
+      }
+      else if (action === 'finder-add') {
+        const item = state.finder.sources[target.dataset.key][Number(target.dataset.idx)];
+        if (item) await addFoundSource(item);
+      }
+      else if (action === 'gh-inspect') {
+        const { repo, file } = githubFile(target.dataset.idx, target.dataset.file);
+        inspectGithubFile(repo, file);
+      }
+      else if (action === 'gh-import') {
+        const { repo, file } = githubFile(target.dataset.idx, target.dataset.file);
+        busy(target, true, 'Importing');
+        try { await importGithubFile(repo, file); } finally { busy(target, false); }
+      }
+      else if (action === 'gh-source') {
+        const { repo, file } = githubFile(target.dataset.idx, target.dataset.file);
+        busy(target, true, 'Working');
+        try { await connectGithubSource(repo, file); } finally { busy(target, false); }
+      }
       else if (action === 'monitor-check-all') { await checkAllChannels(target); }
       else if (action === 'monitor-refresh') { await Promise.all([loadMonitor(), loadMonitorSummary()]); }
       else if (action === 'grant-admin') { openGrantDialog(); }

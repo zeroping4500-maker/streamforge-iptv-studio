@@ -23,6 +23,7 @@ import db
 import m3u
 import net
 import services
+import source_finder
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
@@ -475,6 +476,105 @@ class Handler(SimpleHTTPRequestHandler):
                 source = services.create_source(body.get("name"), body.get("url"))
                 auth.audit("source.create", source["name"], identity, self.client_ip(self))
                 return self.send_json({"source": source}, 201)
+        # Source finder: deep search, bulk search, GitHub and Televizo discovery
+        def flag(name, default="1"):
+            return (query.get(name) or [default])[0] == "1"
+
+        if path == "/api/sources/search" and method == "GET":
+            q = (query.get("q") or [""])[0].strip()[:120]
+            if len(q) < 2:
+                raise services.ValidationError("Enter a channel name", "q")
+            sources = source_finder.find_sources(
+                q, check_live=flag("probe"), include_televizo=flag("include_televizo"),
+                include_web=flag("include_web"), include_github=flag("include_github"),
+                strict=flag("strict"), limit=12,
+            )
+            return self.send_json({"sources": sources, "query": q})
+
+        if path == "/api/sources/web-search" and method == "GET":
+            q = (query.get("q") or [""])[0].strip()[:120]
+            if len(q) < 2:
+                raise services.ValidationError("Enter a channel name or keyword", "q")
+            sources = source_finder.search_web(
+                q, limit=8, check_live=flag("probe"), strict=flag("strict", "0"),
+            )
+            return self.send_json({"sources": sources, "query": q})
+
+        if path == "/api/sources/bulk-search" and method == "POST":
+            body = self.read_json()
+            names = body.get("names") or []
+            raw_text = str(body.get("raw_text") or "")
+            channel_ids = body.get("channel_ids") or []
+            items = []
+            if isinstance(channel_ids, list) and channel_ids:
+                clean_ids = [str(c) for c in channel_ids[:100]
+                             if re.fullmatch(r"[A-Za-z0-9_-]+", str(c))]
+                if clean_ids:
+                    marks = ",".join(["%s"] * len(clean_ids))
+                    with db.get_db() as conn:
+                        rows = conn.execute(
+                            f"SELECT id AS channel_id, name, tvg_id, category FROM channels WHERE id IN ({marks})",
+                            tuple(clean_ids),
+                        ).fetchall()
+                    items.extend(dict(row) for row in rows)
+            if raw_text and not (isinstance(names, list) and names):
+                names = [line.strip() for line in raw_text.splitlines() if line.strip()]
+            if not isinstance(names, list):
+                names = []
+            for item in names:
+                if len(items) >= 100:
+                    break
+                if isinstance(item, dict):
+                    items.append(item)
+                elif isinstance(item, str) and item.strip():
+                    items.append(item.strip())
+            if not items:
+                raise services.ValidationError("Add at least one channel name", "names")
+            results = source_finder.bulk_find_sources(
+                items[:100], check_live=bool(body.get("probe_live", True)),
+                include_televizo=bool(body.get("include_televizo", True)),
+                include_web=bool(body.get("include_web", True)),
+                include_github=bool(body.get("include_github", True)),
+                strict=bool(body.get("strict", True)),
+            )
+            found_count = sum(1 for r in results if r.get("found"))
+            online_count = sum(1 for r in results if r.get("status") == "online")
+            auth.audit("sources.bulk_search", f"{len(items[:100])} names -> {found_count} found",
+                       identity, self.client_ip(self))
+            return self.send_json({
+                "total_requested": len(items[:100]),
+                "found_count": found_count,
+                "online_count": online_count,
+                "results": results,
+            })
+
+        if path == "/api/github/search-repos" and method == "GET":
+            q = (query.get("q") or [""])[0].strip()[:80]
+            return self.send_json({
+                "repositories": source_finder.github_repositories(q, limit=8),
+                "query": q,
+            })
+
+        if path == "/api/github/preview-playlist" and method == "POST":
+            body = self.read_json()
+            try:
+                data = source_finder.preview_github_playlist(
+                    body.get("url"), str(body.get("filter_query") or ""),
+                )
+            except ValueError as exc:
+                raise services.ValidationError(str(exc), "url")
+            except OSError as exc:
+                raise services.ValidationError(f"The playlist could not be fetched: {exc}", "url", 502)
+            return self.send_json(data)
+
+        if path == "/api/televizo/extract" and method == "POST":
+            body = self.read_json()
+            target = str(body.get("query") or body.get("url") or "").strip()[:300]
+            if not target:
+                raise services.ValidationError("Enter a channel name or Televizio page URL", "query")
+            result = source_finder.extract_televizo(target, check_live=bool(body.get("probe", True)))
+            return self.send_json(result)
+
         match = re.fullmatch(r"/api/sources/([A-Za-z0-9_-]+)", path)
         if match:
             source_id = match.group(1)

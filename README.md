@@ -28,6 +28,11 @@ extra service.
 - **Sources**: subscription URLs that can be synced into a playlist. A sync adds
   new channels and refreshes changed URLs. A failed sync keeps the last stored
   URL. Enabled sources refresh on a schedule.
+- **Source finder**: find live stream links by channel name. Single channel deep
+  search, bulk search of up to 100 names, and a GitHub & web tab. Televizio.live
+  resolution works over plain HTTP; GitHub playlists can be inspected and
+  imported; web search uses DuckDuckGo plus optional GitHub code search
+  (`GITHUB_TOKEN`).
 - **Administration**: Neon Auth email-code sign-in, server-side sessions,
   admin allowlist, audit log, session limit and revocable share links.
 
@@ -53,6 +58,7 @@ The sidebar collapses on desktop and slides over the content on small screens.
 | `auth.py` | Neon Auth proxy, token verification, sessions, permissions |
 | `net.py` | SSRF-guarded fetching and truthful stream probing |
 | `m3u.py` | M3U parsing, deduplication and export |
+| `source_finder.py` | Source finder: Televizio, GitHub, web and bulk search |
 | `liveness.py` | Signed-link expiry and status freshness rules |
 | `static/` | Single-page panel: `index.html`, `app.js`, `styles.css` |
 | `tests/` | Unit, API, migration and browser tests |
@@ -100,6 +106,8 @@ See `.env.example`. The important variables:
 - `STREAM_CHECK_HOURS` / `SOURCE_REFRESH_HOURS` - schedule intervals (0 disables).
 - `CHECK_WORKERS` - concurrent stream probes per check (default 3, max 32).
 - `RUN_SCHEDULER=0` - disable background jobs entirely.
+- `GITHUB_TOKEN` - optional token for GitHub code search in the Source finder.
+  Repository search, web search and Televizio work without it.
 
 ## Subscription links
 
@@ -245,7 +253,8 @@ duplicated a simpler path. Existing database rows are not deleted.
 
 | Removed | Reason |
 | --- | --- |
-| Televizo, smotret.tv, tvnow.st, theDaddy and other site scrapers | Unauthorized access, frequent breakage, required headless Chromium |
+| smotret.tv, tvnow.st, theDaddy and other site scrapers | Unauthorized access, frequent breakage, required headless Chromium |
+| Televizo live (restored in the Source finder) | Page-to-player resolution now runs over plain HTTP, without headless Chromium |
 | YouTube / RuTube / Dailymotion source search | Scraping and unlicensed streams; high maintenance |
 | 25k provider catalog sync and bundled stream lists | Stale links, large memory use, not owned by the user |
 | Auto-failover backup promotion and backup-source UI | Depended on scraped sources; could silently change a working URL |
